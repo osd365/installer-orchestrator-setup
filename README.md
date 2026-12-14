@@ -19,6 +19,9 @@ SHA-256 fingerprint, and runs it only if the fingerprint matches.
 | `4-Signing.ps1` | Azure Artifact Signing (optional) |
 | `5-Connect-Packagers.ps1` | Checks every part and writes the connection file |
 
+The Intune and Group Policy template (ADMX and ADML) is in `policy/`: import
+it in Intune under Devices, Configuration, Import ADMX.
+
 Every script shows its plan and changes nothing until you type Y; add
 `-WhatIf` to see the plan only. Fingerprints are in `SHA256SUMS`.
 

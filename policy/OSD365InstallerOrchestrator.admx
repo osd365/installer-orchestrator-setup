@@ -1,0 +1,129 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  OSD365 Installer Orchestrator: settings administrators deploy through Intune
+  (Import ADMX) or Group Policy. Decisions #33, #111 and #112.
+  Devices: every computer that runs OSD365 packages.
+  Packaging tool: only the packagers' computers; connects the app.
+  No dependency on Windows.admx, no combo boxes (Intune cannot import them).
+-->
+<policyDefinitions xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" revision="1.0" schemaVersion="1.0" xmlns="http://schemas.microsoft.com/GroupPolicy/2006/07/PolicyDefinitions">
+  <policyNamespaces>
+    <target prefix="osd365io" namespace="OSD365.Policies.InstallerOrchestrator" />
+  </policyNamespaces>
+  <resources minRequiredRevision="1.0" />
+  <supportedOn>
+    <definitions>
+      <definition name="SUPPORTED_Windows10" displayName="$(string.SUPPORTED_Windows10)" />
+    </definitions>
+  </supportedOn>
+  <categories>
+    <category name="Cat_Product" displayName="$(string.Cat_Product)" />
+    <category name="Cat_Devices" displayName="$(string.Cat_Devices)">
+      <parentCategory ref="Cat_Product" />
+    </category>
+    <category name="Cat_Packaging" displayName="$(string.Cat_Packaging)">
+      <parentCategory ref="Cat_Product" />
+    </category>
+  </categories>
+  <policies>
+
+    <!-- ===================== Devices ===================== -->
+
+    <policy name="CacheEnabled" class="Machine" displayName="$(string.CacheEnabled)" explainText="$(string.CacheEnabled_Help)" key="Software\Policies\OSD365 Installer Orchestrator" valueName="CacheEnabled">
+      <parentCategory ref="Cat_Devices" />
+      <supportedOn ref="SUPPORTED_Windows10" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+
+    <policy name="CacheMaxSizeGb" class="Machine" displayName="$(string.CacheMaxSizeGb)" explainText="$(string.CacheMaxSizeGb_Help)" presentation="$(presentation.CacheMaxSizeGb)" key="Software\Policies\OSD365 Installer Orchestrator">
+      <parentCategory ref="Cat_Devices" />
+      <supportedOn ref="SUPPORTED_Windows10" />
+      <elements>
+        <decimal id="CacheMaxSizeGb_Value" valueName="CacheMaxSizeGb" minValue="1" maxValue="1024" required="true" />
+      </elements>
+    </policy>
+
+    <policy name="CacheRequireSigned" class="Machine" displayName="$(string.CacheRequireSigned)" explainText="$(string.CacheRequireSigned_Help)" key="Software\Policies\OSD365 Installer Orchestrator" valueName="CacheRequireSigned">
+      <parentCategory ref="Cat_Devices" />
+      <supportedOn ref="SUPPORTED_Windows10" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+
+    <policy name="PrivateTrustIdentities" class="Machine" displayName="$(string.PrivateTrustIdentities)" explainText="$(string.PrivateTrustIdentities_Help)" presentation="$(presentation.PrivateTrustIdentities)" key="Software\Policies\OSD365 Installer Orchestrator">
+      <parentCategory ref="Cat_Devices" />
+      <supportedOn ref="SUPPORTED_Windows10" />
+      <elements>
+        <list id="PrivateTrustIdentities_List" key="Software\Policies\OSD365 Installer Orchestrator\Private Trust identities" />
+      </elements>
+    </policy>
+
+    <!-- ===================== Packaging tool ===================== -->
+
+    <policy name="ConnectOrganisation" class="Machine" displayName="$(string.ConnectOrganisation)" explainText="$(string.ConnectOrganisation_Help)" presentation="$(presentation.ConnectOrganisation)" key="Software\Policies\OSD365 Installer Orchestrator\Packaging tool">
+      <parentCategory ref="Cat_Packaging" />
+      <supportedOn ref="SUPPORTED_Windows10" />
+      <elements>
+        <text id="Organisation_Value" valueName="Organisation" maxLength="253" required="true" />
+        <text id="ClientId_Value" valueName="ClientId" maxLength="36" required="true" />
+        <text id="PackagersGroupId_Value" valueName="PackagersGroupId" maxLength="36" required="true" />
+      </elements>
+    </policy>
+
+    <policy name="ConnectStorage" class="Machine" displayName="$(string.ConnectStorage)" explainText="$(string.ConnectStorage_Help)" presentation="$(presentation.ConnectStorage)" key="Software\Policies\OSD365 Installer Orchestrator\Packaging tool">
+      <parentCategory ref="Cat_Packaging" />
+      <supportedOn ref="SUPPORTED_Windows10" />
+      <elements>
+        <text id="StorageAccount_Value" valueName="StorageAccount" maxLength="24" required="true" />
+      </elements>
+    </policy>
+
+    <policy name="ConnectFoundry" class="Machine" displayName="$(string.ConnectFoundry)" explainText="$(string.ConnectFoundry_Help)" presentation="$(presentation.ConnectFoundry)" key="Software\Policies\OSD365 Installer Orchestrator\Packaging tool">
+      <parentCategory ref="Cat_Packaging" />
+      <supportedOn ref="SUPPORTED_Windows10" />
+      <elements>
+        <text id="FoundryProject_Value" valueName="FoundryProject" maxLength="256" required="true" />
+        <text id="FoundryModel_Value" valueName="FoundryModel" maxLength="64" />
+      </elements>
+    </policy>
+
+    <policy name="ConnectSigning" class="Machine" displayName="$(string.ConnectSigning)" explainText="$(string.ConnectSigning_Help)" presentation="$(presentation.ConnectSigning)" key="Software\Policies\OSD365 Installer Orchestrator\Packaging tool">
+      <parentCategory ref="Cat_Packaging" />
+      <supportedOn ref="SUPPORTED_Windows10" />
+      <elements>
+        <text id="SigningAccount_Value" valueName="SigningAccount" maxLength="24" required="true" />
+        <text id="SigningProfile_Value" valueName="SigningProfile" maxLength="100" required="true" />
+        <enum id="SigningRegion_Value" valueName="SigningRegion" required="true">
+          <item displayName="$(string.Region_brazilsouth)"><value><string>brazilsouth</string></value></item>
+          <item displayName="$(string.Region_centralus)"><value><string>centralus</string></value></item>
+          <item displayName="$(string.Region_eastus)"><value><string>eastus</string></value></item>
+          <item displayName="$(string.Region_japaneast)"><value><string>japaneast</string></value></item>
+          <item displayName="$(string.Region_koreacentral)"><value><string>koreacentral</string></value></item>
+          <item displayName="$(string.Region_northcentralus)"><value><string>northcentralus</string></value></item>
+          <item displayName="$(string.Region_northeurope)"><value><string>northeurope</string></value></item>
+          <item displayName="$(string.Region_polandcentral)"><value><string>polandcentral</string></value></item>
+          <item displayName="$(string.Region_southcentralus)"><value><string>southcentralus</string></value></item>
+          <item displayName="$(string.Region_switzerlandnorth)"><value><string>switzerlandnorth</string></value></item>
+          <item displayName="$(string.Region_westcentralus)"><value><string>westcentralus</string></value></item>
+          <item displayName="$(string.Region_westeurope)"><value><string>westeurope</string></value></item>
+          <item displayName="$(string.Region_westus)"><value><string>westus</string></value></item>
+          <item displayName="$(string.Region_westus2)"><value><string>westus2</string></value></item>
+          <item displayName="$(string.Region_westus3)"><value><string>westus3</string></value></item>
+        </enum>
+        <enum id="SigningTrust_Value" valueName="SigningTrust" required="true">
+          <item displayName="$(string.Trust_public)"><value><string>public</string></value></item>
+          <item displayName="$(string.Trust_private)"><value><string>private</string></value></item>
+        </enum>
+      </elements>
+    </policy>
+
+    <policy name="RequireSigning" class="Machine" displayName="$(string.RequireSigning)" explainText="$(string.RequireSigning_Help)" key="Software\Policies\OSD365 Installer Orchestrator\Packaging tool" valueName="RequireSigning">
+      <parentCategory ref="Cat_Packaging" />
+      <supportedOn ref="SUPPORTED_Windows10" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+
+  </policies>
+</policyDefinitions>
