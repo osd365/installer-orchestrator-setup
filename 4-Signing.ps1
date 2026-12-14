@@ -26,13 +26,20 @@
       from a day to a few weeks.
 
       Second run, with -IdentityValidationId
-        4. Creates a Public Trust certificate profile from the validation.
+        4. Creates a Public Trust (or Private Trust) certificate profile from
+           the validation.
         5. Gives the packagers group Microsoft's Artifact Signing Certificate
            Profile Signer role on that one profile, so they can sign with it.
            Other profiles in the account stay out of their reach.
 
     No certificate or key ever leaves Microsoft's service: packages are
     signed there, and each certificate lasts only a few days.
+
+    Public Trust (the default, and recommended) is trusted by every Windows
+    device. Private Trust is for organisations that sign only for their own
+    devices: its signatures are trusted where your device policy names your
+    organisation's Private Trust identity, which this script shows you at
+    the end. Choose with -Trust, or answer when asked.
 
     Nothing changes until you have seen the plan and typed Y. Run with
     -WhatIf to see the plan only. Safe to run again: it remembers the
@@ -47,6 +54,12 @@
 .PARAMETER ProfileName
     Name for the certificate profile, 5 to 100 letters, numbers and
     hyphens. Default: the name chosen on the first run, or osd365io-packages.
+
+.PARAMETER Trust
+    Public (the default) or Private. Asked when the account has no
+    certificate profile for this product yet. Private needs a Private
+    identity validation, which Microsoft checks against your Azure tenant
+    only and usually completes much faster than Public.
 
 .PARAMETER IdentityValidationId
     The Identity validation ID shown in the Azure portal once Microsoft
@@ -95,6 +108,7 @@ param(
     [ValidatePattern('^[a-zA-Z][a-zA-Z0-9-]{2,23}$')] [string] $AccountName,
     [ValidatePattern('^[a-zA-Z][a-zA-Z0-9-]{4,99}$')] [string] $ProfileName = 'osd365io-packages',
     [ValidatePattern('^[0-9a-fA-F-]{36}$')] [string] $IdentityValidationId,
+    [ValidateSet('Public', 'Private')] [string] $Trust = 'Public',
     [string] $ResourceGroup = 'osd365io',
     [string] $Location = 'westus2',
     [ValidateSet('Basic', 'Premium')] [string] $Sku = 'Basic',
@@ -413,6 +427,26 @@ function New-Suffix { -join ((48..57) + (97..122) | Get-Random -Count 6 | ForEac
 # with the profile it is given on. Same ID everywhere.
 $Signer = '2837e146-70d7-4cfd-ad55-7efa6464f958'
 
+# Public or Private, asked once when this product's profile is still to be
+# made; -Trust or an earlier run's choice is used without asking.
+function Read-Trust {
+    if ($script:TrustGiven -or $Yes -or ($account -and $account.tags.'osd365io-trust')) { return $Trust }
+    Write-Title 'Public or Private Trust?'
+    Write-Note '1. Public (recommended): every Windows device trusts your packages. Microsoft checks your organisation''s legal details first.'
+    Write-Note '2. Private: only for packages you deploy to your own devices. Devices trust them through a policy you set, and'
+    Write-Note '   Microsoft checks only your Azure tenant. Choose it if you sign with App Control for Business in mind.'
+    while ($true) {
+        $answer = (Read-Host '    1 or 2 (press Enter for 1)').Trim()
+        if ($answer -in '', '1') { return 'Public' }
+        if ($answer -eq '2') { return 'Private' }
+        Write-Warn 'Type 1 or 2.'
+    }
+}
+$script:TrustGiven = $PSBoundParameters.ContainsKey('Trust')
+
+# The certificate profile type for each kind of trust (decision #135).
+$ProfileTypes = @{ Public = 'PublicTrust'; Private = 'PrivateTrust' }
+
 try {
 
 #region 1. Where -------------------------------------------------------------------
@@ -481,6 +515,8 @@ if ($account) {
     Write-Done "Found the signing account: $AccountName ($ResourceGroup, $Location)"
     # The profile name chosen on the first run, recorded in a tag.
     if (-not $PSBoundParameters.ContainsKey('ProfileName') -and $account.tags.'osd365io-profile') { $ProfileName = $account.tags.'osd365io-profile' }
+    # And the kind of trust chosen then.
+    if (-not $PSBoundParameters.ContainsKey('Trust') -and $account.tags.'osd365io-trust' -in 'Public', 'Private') { $Trust = $account.tags.'osd365io-trust' }
     # In your own account, a name you type that is already one of your
     # certificate profiles is never taken over without asking.
     $profileAsked = $false
@@ -503,18 +539,23 @@ if ($account) {
     if ($certProfile) {
         # A profile is only kept if it is what this setup would have made.
         $pp = $certProfile.properties
-        if ($pp.profileType -ne 'PublicTrust') { throw "The certificate profile '$ProfileName' is $($pp.profileType), not Public Trust. Choose another -ProfileName." }
+        $kind = $ProfileTypes.Keys | Where-Object { $ProfileTypes[$_] -eq $pp.profileType }
+        if (-not $kind) { throw "The certificate profile '$ProfileName' is $($pp.profileType), which cannot sign packages. Choose another -ProfileName." }
+        if ($PSBoundParameters.ContainsKey('Trust') -and $kind -ne $Trust) { throw "The certificate profile '$ProfileName' is $kind Trust, not $Trust Trust. Choose another -ProfileName." }
+        $Trust = $kind
         if ($pp.provisioningState -ne 'Succeeded' -or ($pp.status -and $pp.status -ne 'Active')) { Write-Warn "The certificate profile '$ProfileName' is $($pp.provisioningState) $($pp.status), so signing may fail until it is active." }
-        Write-Done "Found the certificate profile: $ProfileName (Public Trust)"
+        Write-Done "Found the certificate profile: $ProfileName ($Trust Trust)"
     }
     $isOurs = $certProfile -and (Get-RoleHolders $certProfile.id $Signer | Where-Object { $_.properties.principalId -eq $group.id })
     if ($shared) { Write-Note 'Your organisation''s own account: its certificate profiles are left as they are.' }
 
+    if (-not $certProfile) { $Trust = Read-Trust }
+
     # An identity validation your organisation has already completed in this
-    # account, read from its existing Public Trust profiles, can be used at once.
+    # account, read from its existing profiles of the same kind, can be used at once.
     if (-not $certProfile -and -not $IdentityValidationId -and -not $Yes) {
         $known = @((Invoke-Arm GET "$($account.id)/certificateProfiles?api-version=2025-10-13").value |
-                Where-Object { $_.properties.profileType -eq 'PublicTrust' -and $_.properties.identityValidationId } |
+                Where-Object { $_.properties.profileType -eq $ProfileTypes[$Trust] -and $_.properties.identityValidationId } |
                 Group-Object { $_.properties.identityValidationId } | ForEach-Object { $_.Group[0] })
         if ($known) {
             Write-Title 'Use a completed identity validation?'
@@ -532,6 +573,7 @@ if ($account) {
     }
 } else {
     Write-Note 'No signing account yet: one will be created.'
+    $Trust = Read-Trust
 }
 
 if (-not $Yes -and -not $profileAsked -and (-not $account -or -not $certProfile)) { Write-Note 'Names: press Enter to accept each suggestion.' }
@@ -562,11 +604,11 @@ Complete-Step
 $plan = @([pscustomobject]@{ Action = $(if ($account) { 'Use' } else { 'Create' }); Item = 'Signing account'; Detail = "$AccountName in $ResourceGroup ($Location)$(if (-not $account) { ", $Sku" })$(if ($shared) { ', your own: its profiles left as they are' })" })
 if ($shared) { $plan += [pscustomobject]@{ Action = 'Add'; Item = 'Tags'; Detail = 'osd365io tags on the account, so the pack can find it again' } }
 if ($certProfile) {
-    $plan += [pscustomobject]@{ Action = 'Keep'; Item = 'Certificate profile'; Detail = "$ProfileName (Public Trust)" }
+    $plan += [pscustomobject]@{ Action = 'Keep'; Item = 'Certificate profile'; Detail = "$ProfileName ($Trust Trust)" }
 } elseif ($IdentityValidationId) {
-    $plan += [pscustomobject]@{ Action = 'Create'; Item = 'Certificate profile'; Detail = "$ProfileName (Public Trust) from validation $IdentityValidationId" }
+    $plan += [pscustomobject]@{ Action = 'Create'; Item = 'Certificate profile'; Detail = "$ProfileName ($Trust Trust) from validation $IdentityValidationId" }
 } else {
-    $plan += [pscustomobject]@{ Action = 'Later'; Item = 'Certificate profile'; Detail = "$ProfileName, after Microsoft validates your organisation (instructions follow)" }
+    $plan += [pscustomobject]@{ Action = 'Later'; Item = 'Certificate profile'; Detail = "$ProfileName ($Trust Trust), after Microsoft validates your organisation (instructions follow)" }
 }
 if ($certProfile -or $IdentityValidationId) {
     $plan += [pscustomobject]@{ Action = 'Grant'; Item = 'Access'; Detail = "$($group.displayName): Certificate Profile Signer on $ProfileName only" }
@@ -589,12 +631,12 @@ if (-not $account -or ($IdentityValidationId -and -not $certProfile)) {
 }
 if (-not $account) {
     $account = Invoke-Az artifact-signing create --name $AccountName --resource-group $ResourceGroup --location $Location `
-        --sku $Sku --tags "$PackTag=signing" "osd365io-profile=$ProfileName" "osd365io-shared=no" --subscription $Target.Sub
+        --sku $Sku --tags "$PackTag=signing" "osd365io-profile=$ProfileName" "osd365io-trust=$Trust" "osd365io-shared=no" --subscription $Target.Sub
     Write-Done "Created: $AccountName"
 } else {
     Write-Done "Used: $AccountName"
 }
-Add-PackTag $account.id @("$PackTag=signing", "osd365io-profile=$ProfileName", "osd365io-shared=$(if ($shared) { 'yes' } else { 'no' })")
+Add-PackTag $account.id @("$PackTag=signing", "osd365io-profile=$ProfileName", "osd365io-trust=$Trust", "osd365io-shared=$(if ($shared) { 'yes' } else { 'no' })")
 Complete-Step
 
 #endregion
@@ -619,8 +661,9 @@ if (-not $certProfile -and -not $IdentityValidationId) {
     } else { Write-Done 'You have the Artifact Signing Identity Verifier role on this account' }
     if ($shared) { Write-Note 'If your organisation has already completed identity validation in this account, run again and give its ID; otherwise:' }
     Write-Note "1. Open the signing account '$AccountName' in the Azure portal."
-    Write-Note '2. Choose Objects > Identity validations > New identity > Public.'
-    Write-Note '3. Enter your organisation''s legal details exactly as registered, and submit.'
+    Write-Note "2. Choose Objects > Identity validations > New identity > Organization > $Trust."
+    if ($Trust -eq 'Public') { Write-Note '3. Enter your organisation''s legal details exactly as registered, and submit.' }
+    else { Write-Note '3. Fill in the form. The Organizational unit (for example Application Packaging) appears in the certificate''s name.' }
     Write-Note '4. When the status shows Completed, copy its Identity validation ID and run:'
     Write-Note '       ./4-Signing.ps1 -IdentityValidationId <the ID>'
     Write-Note 'Validation can take from a day to a few weeks. Everything else in setup can go ahead meanwhile.'
@@ -635,8 +678,10 @@ Start-Step 'The certificate profile'
 if (-not $certProfile) {
     # Public Trust: the signature shows your organisation's validated name as
     # the publisher and chains to a certificate authority Windows trusts.
+    # Private Trust: trusted only where your device policy names your
+    # organisation's Private Trust identity (decision #138).
     $certProfile = Invoke-Az artifact-signing certificate-profile create --account-name $AccountName --resource-group $ResourceGroup `
-        --name $ProfileName --profile-type PublicTrust --identity-validation-id $IdentityValidationId --subscription $Target.Sub
+        --name $ProfileName --profile-type $ProfileTypes[$Trust] --identity-validation-id $IdentityValidationId --subscription $Target.Sub
     Write-Done "Created: $ProfileName"
 } else {
     Write-Done "Used: $ProfileName"
@@ -656,11 +701,41 @@ Complete-Step
 #endregion
 #region 7. Summary ------------------------------------------------------------------------
 
-Complete-Run 'Done' ([ordered]@{
-        'Signing account'     = "$AccountName ($Location)"
-        'Certificate profile' = "$ProfileName (Public Trust)"
-        'Signing address'     = $account.properties.accountUri
-    }) @('Run 5-Connect-Packagers.ps1.')
+# Private Trust: the value devices are told to trust (decisions #138, #139),
+# read from the profile's current certificate. Each certificate carries two:
+# the identity validation's, shared by every Private profile made from it,
+# listed first; and this profile's own, listed last. Only the profile's own
+# is shown, so devices trust exactly what packagers sign and nothing else
+# your organisation signs with the same validation.
+function Get-ProfileIdentity($Profile) {
+    $values = @("$(@($Profile.properties.certificates)[0].enhancedKeyUsage)".Split(',') |
+            ForEach-Object { $_.Trim() } | Where-Object { $_ -like '1.3.6.1.4.1.311.97.1.3.1.*' })
+    if ($values.Count -ge 2) { $values[-1] }
+}
+$identities = @()
+if ($Trust -eq 'Private') {
+    $liveProfile = Find-Az resource show --ids $certProfile.id --subscription $Target.Sub
+    if (-not $liveProfile) { $liveProfile = $certProfile }
+    $identities = @(Get-ProfileIdentity $liveProfile)
+    Start-Step 'Private Trust identity value, for your devices'
+    if ($identities) {
+        Write-Note 'Devices trust these packages only where the Intune or Group Policy setting'
+        Write-Note '"Trust your organisation''s Private Trust signatures" lists this value. It belongs to this'
+        Write-Note 'certificate profile alone, so other Private profiles in your organisation stay untrusted:'
+        $identities | ForEach-Object { Write-Done $_ }
+    } else {
+        Write-Warn 'The profile has no certificate yet. Run this script again in a few minutes to see the value.'
+    }
+    Complete-Step
+}
+
+$summary = [ordered]@{
+    'Signing account'     = "$AccountName ($Location)"
+    'Certificate profile' = "$ProfileName ($Trust Trust)"
+    'Signing address'     = $account.properties.accountUri
+}
+if ($identities) { $summary['Identity value'] = $identities -join ', ' }
+Complete-Run 'Done' $summary @(@('Run 5-Connect-Packagers.ps1.') + @(if ($Trust -eq 'Private') { 'Set "Trust your organisation''s Private Trust signatures" on your devices, with the value above.' }))
 
 #endregion
 

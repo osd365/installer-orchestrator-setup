@@ -527,11 +527,23 @@ if ($sig.Count -eq 0) {
     $profileName = $sa.tags.'osd365io-profile'
     $acct = Invoke-Az resource show --ids $sa.id --subscription $sa.sub
     $cp = Invoke-Az resource show --ids "$($sa.id)/certificateProfiles/$profileName" --subscription $sa.sub
-    if ($cp.properties.profileType -ne 'PublicTrust') { Write-Missing "The certificate profile $profileName is not Public Trust. Run 4-Signing.ps1 again." }
+    # Public Trust, or Private Trust for organisations that sign only for
+    # their own devices (decision #135); the kind is recorded for the app.
+    $trust = @{ PublicTrust = 'public'; PrivateTrust = 'private' }[[string]$cp.properties.profileType]
+    if (-not $trust) { Write-Missing "The certificate profile $profileName is $($cp.properties.profileType), which cannot sign packages. Run 4-Signing.ps1 again." }
     else {
         if ($cp.properties.status -and $cp.properties.status -ne 'Active') { Write-Warn "The certificate profile is $($cp.properties.status); signing works once it is Active." }
-        $signing = [ordered]@{ account = $sa.name; profile = $profileName; endpoint = $acct.properties.accountUri.TrimEnd('/') }
-        Write-Done "Signing: $($sa.name), profile $profileName, packagers have access"
+        $signing = [ordered]@{ account = $sa.name; profile = $profileName; endpoint = $acct.properties.accountUri.TrimEnd('/'); trust = $trust }
+        if ($trust -eq 'private') {
+            # This profile's own value, listed last; the first is shared by every
+            # Private profile from the same identity validation (decision #139).
+            $values = @("$(@($cp.properties.certificates)[0].enhancedKeyUsage)".Split(',') |
+                    ForEach-Object { $_.Trim() } | Where-Object { $_ -like '1.3.6.1.4.1.311.97.1.3.1.*' })
+            if ($values.Count -ge 2) { $signing.identity = $values[-1] }
+            else { Write-Warn 'The Private Trust profile has no certificate yet, so its identity value is not in the file. Run this script again in a few minutes.' }
+        }
+        Write-Done "Signing: $($sa.name), profile $profileName ($trust trust), packagers have access"
+        if ($trust -eq 'private') { Write-Note 'Private Trust: devices trust these packages only where your Private Trust device policy names your organisation''s identity (see 4-Signing.ps1).' }
     }
 }
 Complete-Step $(if ($Missing.Count -gt $before) { 'warning' } else { 'done' })
@@ -590,7 +602,7 @@ Complete-Run 'Done' ([ordered]@{
         'Connection file' = $path
         'Organisation'    = $org.displayName
         'Packagers group' = $group.displayName
-        'Signing'         = $(if ($signing) { "Azure Artifact Signing, $($signing.profile)" } else { 'your own certificate' })
+        'Signing'         = $(if ($signing) { "Azure Artifact Signing, $($signing.profile) ($($signing.trust) trust)" } else { 'your own certificate' })
         'Signing required' = $(if ($require) { 'yes' } else { 'no' })
     }) @('Download the file from Cloud Shell (Manage files > Download).', 'Send it to your packagers yourself; in the app: Import the connection file.')
 
