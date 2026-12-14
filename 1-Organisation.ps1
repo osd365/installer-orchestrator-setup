@@ -711,8 +711,11 @@ foreach ($w in $Wanted) {
     Write-Done "Consent given: $($w.Name), $scope"
 }
 foreach ($g in $extraGrants) {
+    # Name the service and who it was for, so the report says what went.
+    $service = (Invoke-Graph GET "/servicePrincipals/$($g.resourceId)?`$select=displayName").displayName
+    $for = if ($g.consentType -eq 'AllPrincipals') { 'for the organisation' } else { 'for one person' }
     Invoke-Graph DELETE "/oauth2PermissionGrants/$($g.id)" | Out-Null
-    Write-Done "Removed a permission grant this setup does not give: $($g.scope)"
+    Write-Done "Removed a permission grant this setup does not give: $service, $($g.scope.Trim()), $for"
 }
 foreach ($o in $appOwners) {
     if (-not $Yes -and (Read-Answer "    Remove $($o.displayName) as an owner of the app registration? Type Y to remove, or press Enter to keep")) {
