@@ -72,10 +72,6 @@
 .PARAMETER TenantId
     The tenant to set up. Default: the tenant Azure Cloud Shell is signed in to.
 
-.PARAMETER UseDeviceCode
-    Sign in with a code at microsoft.com/devicelogin instead of a browser
-    window. Always used in Azure Cloud Shell, which has no browser.
-
 .PARAMETER Yes
     Make the changes without asking, accepting every suggested name.
 
@@ -90,12 +86,9 @@
               Groups Administrator and Privileged Role Administrator (to give
               administrator consent).
     Runs in:  Azure Cloud Shell (PowerShell). Nothing to install.
-    Signs in: Microsoft Graph PowerShell, with only the permissions in
-              $GraphScopes, for this run only (never saved for later). The
-              first time, Microsoft may ask you to approve those permissions
-              for "Microsoft Graph Command Line Tools"; that approval belongs
-              to Microsoft's own tool, is separate from this setup, and stays
-              until you remove it in Enterprise applications.
+    Signs in: Nothing extra. Microsoft Graph is reached with the sign-in
+              Azure Cloud Shell already has (decision #148), so there is no
+              code to enter; it lasts as long as your Cloud Shell session.
     Report:   Every run saves a run report (HTML) in ~/osd365io-setup-reports.
     Product:  OSD365 Installer Orchestrator. Setup pack, part 1.
 #>
@@ -106,7 +99,6 @@ param(
     [string] $PackagersGroupId,
     [string[]] $AddMember,
     [string] $TenantId,
-    [switch] $UseDeviceCode,
     [switch] $Yes
 )
 
@@ -438,18 +430,6 @@ function New-Suffix { -join ((48..57) + (97..122) | Get-Random -Count 6 | ForEac
 
 #region Settings ---------------------------------------------------------------
 
-# What this script asks Microsoft Graph PowerShell for, and why. These are YOUR
-# rights for this run only; the sign-in is kept in this PowerShell process and
-# ended when the script ends, however it ends.
-$GraphScopes = @(
-    'User.Read'                              # read your organisation's name
-    'User.ReadBasic.All'                     # find people named with -AddMember
-    'Application.ReadWrite.All'              # create and update the app registration
-    'DelegatedPermissionGrant.ReadWrite.All' # give administrator consent
-    'AppRoleAssignment.ReadWrite.All'        # assign the packagers group to the app
-    'Group.ReadWrite.All'                    # find or create the packagers group
-)
-
 # The permissions the app registration requests. IDs are Microsoft's fixed
 # identifiers; the Foundry one is looked up when the script runs.
 $Wanted = @(
@@ -466,18 +446,19 @@ $Wanted = @(
 #endregion
 #region Microsoft Graph ----------------------------------------------------------
 
-# One call to Microsoft Graph through the signed-in Graph PowerShell session.
-# Lists are followed page by page, so nothing is missed in a large tenant.
+# One call to Microsoft Graph, with the sign-in Azure Cloud Shell already has
+# (decision #148). Lists are followed page by page, so nothing is missed in a
+# large tenant.
 function Invoke-Graph([string] $Method, [string] $Path, $Body) {
-    $p = @{ Method = $Method; Uri = "https://graph.microsoft.com/v1.0$Path"; OutputType = 'PSObject' }
+    $p = @{ Method = $Method; Uri = "https://graph.microsoft.com/v1.0$Path"; Headers = @{ Authorization = "Bearer $(Get-Token 'graph')" } }
     if ($null -ne $Body) { $p.Body = ($Body | ConvertTo-Json -Depth 10 -Compress); $p.ContentType = 'application/json' }
-    $r = Invoke-MgGraphRequest @p
+    $r = Invoke-RestMethod @p
     if ($Method -ne 'GET' -or -not ($r -and $r.PSObject.Properties['value'])) { return $r }
     $all = [System.Collections.Generic.List[object]]::new()
     while ($true) {
         $r.value | ForEach-Object { $all.Add($_) }
         if (-not $r.'@odata.nextLink') { break }
-        $r = Invoke-MgGraphRequest -Method GET -Uri $r.'@odata.nextLink' -OutputType PSObject
+        $r = Invoke-RestMethod -Method GET -Uri $r.'@odata.nextLink' -Headers @{ Authorization = "Bearer $(Get-Token 'graph')" }
     }
     [pscustomobject]@{ value = $all.ToArray() }
 }
@@ -501,29 +482,20 @@ try {
 #region 1. Sign in ----------------------------------------------------------------
 
 Start-Run 'Part 1 of 5: Organisation' 'organisation'
-Start-Step 'Signing in to Microsoft Graph, for this run only'
+Start-Step 'Using your Azure Cloud Shell sign-in'
 
-if (-not (Get-Module -ListAvailable Microsoft.Graph.Authentication)) {
-    throw 'Microsoft Graph PowerShell is not available. Run this in Azure Cloud Shell, or install it with: Install-Module Microsoft.Graph.Authentication -Scope CurrentUser'
+# No second sign-in: Microsoft Graph is reached with the Azure CLI sign-in Cloud
+# Shell already has (decision #148), so no code is entered and nothing is kept
+# after the session.
+$null = Get-Target $null
+if ($TenantId -and $TenantId -ne $Target.Tenant) {
+    throw "Azure Cloud Shell is signed in to tenant $($Target.Tenant), not $TenantId. Sign in to the right tenant (az login --tenant $TenantId) and run this script again."
 }
-if (-not $TenantId) {
-    $TenantId = (az account show --query tenantId -o tsv 2>$null)
-    if (-not $TenantId) { throw 'No tenant found. Open Azure Cloud Shell from the Azure portal, or pass -TenantId.' }
-}
-
-# Azure Cloud Shell has no browser of its own, so sign-in uses a code entered at
-# microsoft.com/devicelogin. "Process" keeps the sign-in in this PowerShell
-# process only: it is never saved for later sessions.
-$inCloudShell = $env:AZUREPS_HOST_ENVIRONMENT -like 'cloud-shell*' -or $env:ACC_CLOUD
-$connect = @{ TenantId = $TenantId; Scopes = $GraphScopes; NoWelcome = $true; ContextScope = 'Process' }
-if ($inCloudShell -or $UseDeviceCode) { $connect.UseDeviceCode = $true }
-Write-Note 'Enter the code within two minutes. The first time, Microsoft may ask you to approve these permissions for "Microsoft Graph Command Line Tools": approve them for yourself only, leaving "Consent on behalf of your organisation" unticked.'
-Connect-MgGraph @connect
-$me = Get-MgContext
+$TenantId = $Target.Tenant
 $org = @((Invoke-Graph GET '/organization?$select=displayName,verifiedDomains').value)[0]
 $domain = ($org.verifiedDomains | Where-Object isDefault).name
-$script:Target = [pscustomobject]@{ User = $me.Account; Where = "tenant $($org.displayName) ($domain)" }
-Write-Done "Signed in as $($me.Account)"
+$Target.Where = "tenant $($org.displayName) ($domain)"
+Write-Done "Signed in as $($Target.User)"
 Write-Note "Tenant: $($org.displayName) ($domain, $TenantId)"
 
 #endregion
@@ -794,7 +766,4 @@ Complete-Run 'Done' ([ordered]@{
     Complete-Run 'Stopped with an error' $null @('Fix the problem above and run this script again: it continues from where it stopped.')
     # Run from memory (decision #146): exit would close Cloud Shell itself.
     $global:LASTEXITCODE = 1; return
-} finally {
-    # End the Graph sign-in however the script ends.
-    if (Get-Command Disconnect-MgGraph -ErrorAction SilentlyContinue) { Disconnect-MgGraph -ErrorAction SilentlyContinue | Out-Null }
 }
