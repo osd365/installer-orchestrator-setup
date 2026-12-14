@@ -24,6 +24,12 @@
          - Soft delete: deleted files and containers can be recovered for
            30 days (change with -RetentionDays). This is a safety net, not a
            backup.
+         - How long earlier copies are kept (decisions #149, #150): a
+           lifecycle rule on the account moves earlier copies of package
+           files to cheaper storage after 30 days and deletes each 10 years
+           after it was first saved (change with -CheaperAfterDays and
+           -KeepYears). Current files are never touched. Your other rules
+           are kept.
 
       4. Access for the packagers group: Storage Blob Data Contributor
          (read, write and delete) on the two containers only, never on the
@@ -58,6 +64,15 @@
     Days that deleted files and containers can be recovered. Default: 30,
     or what the account already has if that is longer.
 
+.PARAMETER KeepYears
+    Years an earlier copy of a package file is kept, counted from when that
+    copy was first saved. Default: 10, or what the rule already has if that
+    is longer. Given, it is set exactly: this is how to change it.
+
+.PARAMETER CheaperAfterDays
+    Days after which earlier copies move to the cheaper Cool tier; 0 never
+    moves them. Default: 30.
+
 .PARAMETER PackagersGroupId
     Object ID of the packagers group. Default: the group part 1 set up.
 
@@ -83,6 +98,8 @@ param(
     [string] $Location,
     [ValidateSet('Standard_LRS', 'Standard_ZRS', 'Standard_GRS')] [string] $Redundancy = 'Standard_LRS',
     [ValidateRange(1, 365)] [int] $RetentionDays = 30,
+    [ValidateRange(1, 100)] [int] $KeepYears = 10,
+    [ValidateRange(0, 3650)] [int] $CheaperAfterDays = 30,
     [string] $PackagersGroupId,
     [string] $Subscription,
     [switch] $Yes
@@ -499,6 +516,17 @@ if ($account -and -not $PSBoundParameters.ContainsKey('RetentionDays')) {
     $RetentionDays = [math]::Max($RetentionDays, [int]$props.deleteRetentionPolicy.days)
     $ContainerRetentionDays = [math]::Max($ContainerRetentionDays, [int]$props.containerDeleteRetentionPolicy.days)
 }
+# The account's lifecycle rules: ours is replaced, the organisation's own are
+# kept. A longer keep already set is kept unless -KeepYears is given.
+$LifecycleRule = 'osd365io-earlier-copies'
+$policy = if ($account) { Find-Az storage account management-policy show --account-name $StorageAccountName --resource-group $ResourceGroup --subscription $Target.Sub }
+$otherRules = @($policy.policy.rules | Where-Object { $_ -and $_.name -ne $LifecycleRule })
+$ourRule = @($policy.policy.rules | Where-Object { $_ -and $_.name -eq $LifecycleRule }) | Select-Object -First 1
+$KeepDays = $KeepYears * 365
+if ($ourRule -and -not $PSBoundParameters.ContainsKey('KeepYears')) {
+    $had = [int]$ourRule.definition.actions.version.delete.daysAfterCreationGreaterThan
+    if ($had -gt $KeepDays) { $KeepDays = $had; $KeepYears = [math]::Round($had / 365, 1) }
+}
 Complete-Step
 
 #endregion
@@ -508,6 +536,7 @@ $plan = @(
     [pscustomobject]@{ Action = $(if ($account) { 'Repair' } else { 'Create' }); Item = 'Storage account'; Detail = "$StorageAccountName in $ResourceGroup ($Location)$(if (-not $account) { ", $Redundancy" })" }
     [pscustomobject]@{ Action = 'Set'; Item = 'Security'; Detail = "HTTPS only, $($tls -replace 'TLS1_', 'TLS 1.') or later, no anonymous access, account keys off" }
     [pscustomobject]@{ Action = 'Set'; Item = 'Protection'; Detail = "Versioning on, deleted files recoverable for $RetentionDays days, containers for $ContainerRetentionDays" }
+    [pscustomobject]@{ Action = 'Set'; Item = 'Earlier copies'; Detail = "Kept $KeepYears years from when each was saved$(if ($CheaperAfterDays) { ", in cheaper storage after $CheaperAfterDays days" }); current files never touched" }
     [pscustomobject]@{ Action = 'Ensure'; Item = 'Containers'; Detail = $Containers -join ', ' }
     [pscustomobject]@{ Action = 'Grant'; Item = 'Access'; Detail = "$($group.displayName): Storage Blob Data Contributor on the two containers only, never the rest of the account" }
 )
@@ -546,6 +575,21 @@ Invoke-Az storage account blob-service-properties update --account-name $Storage
     --enable-container-delete-retention true --container-delete-retention-days $ContainerRetentionDays `
     --subscription $Target.Sub | Out-Null
 Write-Done "Versioning on; deleted files kept for $RetentionDays days, containers for $ContainerRetentionDays"
+
+# How long earlier copies are kept (decisions #149, #150). Azure counts an
+# earlier copy's age from when it was first saved; current files are never
+# touched by this rule.
+$versionActions = [ordered]@{ delete = @{ daysAfterCreationGreaterThan = $KeepDays } }
+if ($CheaperAfterDays) { $versionActions.tierToCool = @{ daysAfterCreationGreaterThan = $CheaperAfterDays } }
+$rule = [ordered]@{
+    enabled = $true; name = $LifecycleRule; type = 'Lifecycle'
+    definition = [ordered]@{
+        filters = [ordered]@{ blobTypes = @('blockBlob'); prefixMatch = @('osd365io-private-repository/') }
+        actions = [ordered]@{ version = $versionActions }
+    }
+}
+Invoke-Arm PUT "$($account.id)/managementPolicies/default?api-version=2023-05-01" @{ properties = @{ policy = @{ rules = @($otherRules) + $rule } } } | Out-Null
+Write-Done "Earlier copies kept $KeepYears years$(if ($CheaperAfterDays) { ", in cheaper storage after $CheaperAfterDays days" })"
 Complete-Step
 
 #endregion

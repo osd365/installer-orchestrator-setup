@@ -506,6 +506,16 @@ else {
     $props = Invoke-Az storage account blob-service-properties show --account-name $st.name --resource-group $st.resourceGroup --subscription $st.sub
     if (-not $props.isVersioningEnabled -or -not $props.deleteRetentionPolicy.enabled) { Write-Missing 'Versioning or soft delete is off. Run 2-Storage.ps1 again.' }
     else { Write-Done "Versioning on, deleted files kept for $($props.deleteRetentionPolicy.days) days" }
+    # How long earlier copies are kept (decision #149). Missing is a warning,
+    # not a stop: nothing is lost, the storage only grows.
+    $policy = Find-Az storage account management-policy show --account-name $st.name --resource-group $st.resourceGroup --subscription $st.sub
+    $keep = @($policy.policy.rules | Where-Object { $_ -and $_.name -eq 'osd365io-earlier-copies' -and $_.enabled }) | Select-Object -First 1
+    if ($keep) {
+        $days = [int]$keep.definition.actions.version.delete.daysAfterCreationGreaterThan
+        Write-Done "Earlier copies kept $([math]::Round($days / 365, 1)) years"
+    } else {
+        Write-Warn 'No rule for how long earlier copies are kept, so they are kept forever and storage keeps growing. Run 2-Storage.ps1 again to add it.'
+    }
     foreach ($c in 'osd365io-private-repository', 'osd365io-public-repository') {
         if (-not (Find-Az storage container-rm show --storage-account $st.name --resource-group $st.resourceGroup --name $c --subscription $st.sub)) {
             Write-Missing "Container $c is missing. Run 2-Storage.ps1 again."
