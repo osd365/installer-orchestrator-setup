@@ -26,9 +26,9 @@
            backup.
 
       4. Access for the packagers group: Storage Blob Data Contributor
-         (read, write and delete) on this storage account only. Anyone else
-         holding that role directly on the account is listed, and you can
-         remove them.
+         (read, write and delete) on the two containers only, never on the
+         rest of the account. Anyone else holding that role directly on a
+         container is listed, and you can remove them.
 
     Nothing changes until you have seen the plan and typed Y. Run with
     -WhatIf to see the plan only. Safe to run again: it finds the account it
@@ -165,7 +165,8 @@ function Save-RunReport {
     try {
         $dir = Join-Path $HOME 'osd365io-setup-reports'
         New-Item -ItemType Directory -Force -Path $dir -WhatIf:$false | Out-Null
-        $file = Join-Path $dir ("{0}-{1:yyyyMMdd-HHmmss}.html" -f $script:Run.Part, $script:Run.Started)
+        # A short random part keeps two runs started in the same second apart.
+        $file = Join-Path $dir ("{0}-{1:yyyyMMdd-HHmmss}-{2}.html" -f $script:Run.Part, $script:Run.Started, [guid]::NewGuid().ToString('N').Substring(0, 6))
         $h = { param($t) [System.Net.WebUtility]::HtmlEncode([string]$t) }
         $steps = foreach ($s in $script:Run.Steps) {
             $notes = foreach ($n in $s.Notes) {
@@ -203,7 +204,12 @@ $(if ($plan) { "<h2>The plan</h2><table>$($plan -join '')</table>" })
 "@
         Set-Content -LiteralPath $file -Value $html -Encoding utf8 -WhatIf:$false
         $file
-    } catch { $null }
+    } catch {
+        # Never silent: the report is the record of what happened (review
+        # 2bd64c0, setup finding 28).
+        Write-Host ('    ' + (Paint '33' '!!') + "  The run report could not be saved: $($_.Exception.Message) Copy this window's text if you need a record.")
+        $null
+    }
 }
 
 #endregion
@@ -371,7 +377,21 @@ function Read-Name([string] $Prompt, [string] $Suggested, [string] $Pattern, [st
 function Confirm-Plan([object[]] $Plan) {
     $script:Run.Plan = $Plan
     Write-Title 'The plan'
-    ($Plan | Format-Table -AutoSize | Out-String).Trim() -split "`r?`n" | ForEach-Object { Write-Host "    $_" }
+    # Each line in full, wrapped to the window: nothing is cut off before you
+    # approve it (review 2bd64c0, setup finding 20).
+    $width = [math]::Max(60, $Host.UI.RawUI.WindowSize.Width - 4)
+    $pad = [math]::Max(6, ($Plan | ForEach-Object { "$($_.Action)".Length } | Measure-Object -Maximum).Maximum) + 2
+    $itemPad = [math]::Max(4, ($Plan | ForEach-Object { "$($_.Item)".Length } | Measure-Object -Maximum).Maximum) + 2
+    foreach ($p in $Plan) {
+        $room = [math]::Max(20, $width - 4 - $pad - $itemPad)
+        $words = "$($p.Detail)" -split ' '; $lines = @(); $line = ''
+        foreach ($w in $words) {
+            if ($line -and ($line.Length + 1 + $w.Length) -gt $room) { $lines += $line; $line = $w } else { $line = if ($line) { "$line $w" } else { $w } }
+        }
+        $lines += $line
+        Write-Host ("    " + "$($p.Action)".PadRight($pad) + "$($p.Item)".PadRight($itemPad) + $lines[0])
+        foreach ($l in $lines | Select-Object -Skip 1) { Write-Host ("    " + ''.PadRight($pad + $itemPad) + $l) }
+    }
     Write-Host ''
     if ($WhatIfPreference) { Complete-Run 'Nothing changed (-WhatIf)'; return $false }
     if (-not $Yes -and -not (Read-Answer '  Type Y to make these changes')) { Complete-Run 'Stopped: nothing changed'; return $false }
@@ -425,7 +445,9 @@ if ($StorageAccountName) {
     $account = Find-Az storage account show --name $StorageAccountName --subscription $Target.Sub
 } else {
     $tagged = @(Invoke-Az resource list --tag "$PackTag=storage" --query "[?type=='Microsoft.Storage/storageAccounts']" --subscription $Target.Sub)
-    $ours = @($tagged | Where-Object { Get-RoleHolders $_.id $BlobContributor | Where-Object { $_.properties.principalId -eq $group.id } })
+    # The role is on the private container (decision #142), or on the whole
+    # account where an earlier version of this pack set it up.
+    $ours = @($tagged | Where-Object { $a = $_.id; ("$a/blobServices/default/containers/$($Containers[0])", $a) | Where-Object { Get-RoleHolders $_ $BlobContributor | Where-Object { $_.properties.principalId -eq $group.id } } })
     if ($ours.Count -gt 1) { throw "$($ours.Count) storage accounts are set up for this packagers group ($($ours.name -join ', ')). Run again with -StorageAccountName to choose one." }
     if ($ours.Count -eq 1) { $pick = $ours[0] }
     elseif ($tagged.Count -gt 1) { throw "$($tagged.Count) storage accounts carry the OSD365 tag ($($tagged.name -join ', ')). Run again with -StorageAccountName to choose one." }
@@ -469,9 +491,13 @@ if ($account) {
 # Never weaken what is already stronger: a newer TLS minimum or a longer
 # recovery period you set yourself is kept.
 $tls = if ($account -and $account.minimumTlsVersion -gt 'TLS1_2') { $account.minimumTlsVersion } else { 'TLS1_2' }
+# Files and containers are read separately, so a longer period on either is
+# kept (review 2bd64c0, setup finding 24).
+$ContainerRetentionDays = $RetentionDays
 if ($account -and -not $PSBoundParameters.ContainsKey('RetentionDays')) {
     $props = Invoke-Az storage account blob-service-properties show --account-name $StorageAccountName --resource-group $ResourceGroup --subscription $Target.Sub
     $RetentionDays = [math]::Max($RetentionDays, [int]$props.deleteRetentionPolicy.days)
+    $ContainerRetentionDays = [math]::Max($ContainerRetentionDays, [int]$props.containerDeleteRetentionPolicy.days)
 }
 Complete-Step
 
@@ -481,9 +507,9 @@ Complete-Step
 $plan = @(
     [pscustomobject]@{ Action = $(if ($account) { 'Repair' } else { 'Create' }); Item = 'Storage account'; Detail = "$StorageAccountName in $ResourceGroup ($Location)$(if (-not $account) { ", $Redundancy" })" }
     [pscustomobject]@{ Action = 'Set'; Item = 'Security'; Detail = "HTTPS only, $($tls -replace 'TLS1_', 'TLS 1.') or later, no anonymous access, account keys off" }
-    [pscustomobject]@{ Action = 'Set'; Item = 'Protection'; Detail = "Versioning on, deleted files recoverable for $RetentionDays days" }
+    [pscustomobject]@{ Action = 'Set'; Item = 'Protection'; Detail = "Versioning on, deleted files recoverable for $RetentionDays days, containers for $ContainerRetentionDays" }
     [pscustomobject]@{ Action = 'Ensure'; Item = 'Containers'; Detail = $Containers -join ', ' }
-    [pscustomobject]@{ Action = 'Grant'; Item = 'Access'; Detail = "$($group.displayName): Storage Blob Data Contributor on this account" }
+    [pscustomobject]@{ Action = 'Grant'; Item = 'Access'; Detail = "$($group.displayName): Storage Blob Data Contributor on the two containers only, never the rest of the account" }
 )
 if (-not (Confirm-Plan $plan)) { return }
 
@@ -517,9 +543,9 @@ Write-Done 'Secure connections only, no anonymous access, account keys off'
 Invoke-Az storage account blob-service-properties update --account-name $StorageAccountName --resource-group $ResourceGroup `
     --enable-versioning true `
     --enable-delete-retention true --delete-retention-days $RetentionDays `
-    --enable-container-delete-retention true --container-delete-retention-days $RetentionDays `
+    --enable-container-delete-retention true --container-delete-retention-days $ContainerRetentionDays `
     --subscription $Target.Sub | Out-Null
-Write-Done "Versioning on; deleted files and containers kept for $RetentionDays days"
+Write-Done "Versioning on; deleted files kept for $RetentionDays days, containers for $ContainerRetentionDays"
 Complete-Step
 
 #endregion
@@ -542,7 +568,17 @@ Complete-Step
 #region 6. Access -----------------------------------------------------------------
 
 Start-Step 'Access for the packagers group'
-Grant-Role $BlobContributor 'Storage Blob Data Contributor' $account.id $group
+# On the two containers only, so packagers reach nothing else kept in the
+# account (decision #142).
+foreach ($c in $Containers) {
+    Grant-Role $BlobContributor "Storage Blob Data Contributor on $c" "$($account.id)/blobServices/default/containers/$c" $group
+}
+# Earlier versions of this pack granted the role on the whole account: that
+# grant is taken away now the containers have their own.
+foreach ($o in Get-RoleHolders $account.id $BlobContributor | Where-Object { $_.properties.principalId -eq $group.id }) {
+    Invoke-Arm DELETE "$($o.id)?api-version=2022-04-01" | Out-Null
+    Write-Done "Removed the packagers group's access to the rest of the account"
+}
 Write-Note 'Access can take a few minutes to reach packagers who are already signed in.'
 Complete-Step
 
@@ -562,5 +598,6 @@ Complete-Run 'Done' ([ordered]@{
     Write-Warn $_.Exception.Message
     Complete-Step 'failed'
     Complete-Run 'Stopped with an error' $null @('Fix the problem above and run this script again: it continues from where it stopped.')
-    exit 1
+    # Run from memory (decision #146): exit would close Cloud Shell itself.
+    $global:LASTEXITCODE = 1; return
 }

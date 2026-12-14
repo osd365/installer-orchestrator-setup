@@ -24,7 +24,8 @@
          A deployment costs nothing until it is used.
 
       4. Access for the packagers group: Microsoft's Foundry User role on
-         this Foundry resource.
+         the Foundry resource this setup made, or, in your organisation's
+         own resource, on the product's project only.
 
     Where the AI's work is processed. You choose, and the plan shows it:
       Global     Anywhere in Azure's worldwide network (Global Standard).
@@ -221,7 +222,8 @@ function Save-RunReport {
     try {
         $dir = Join-Path $HOME 'osd365io-setup-reports'
         New-Item -ItemType Directory -Force -Path $dir -WhatIf:$false | Out-Null
-        $file = Join-Path $dir ("{0}-{1:yyyyMMdd-HHmmss}.html" -f $script:Run.Part, $script:Run.Started)
+        # A short random part keeps two runs started in the same second apart.
+        $file = Join-Path $dir ("{0}-{1:yyyyMMdd-HHmmss}-{2}.html" -f $script:Run.Part, $script:Run.Started, [guid]::NewGuid().ToString('N').Substring(0, 6))
         $h = { param($t) [System.Net.WebUtility]::HtmlEncode([string]$t) }
         $steps = foreach ($s in $script:Run.Steps) {
             $notes = foreach ($n in $s.Notes) {
@@ -259,7 +261,12 @@ $(if ($plan) { "<h2>The plan</h2><table>$($plan -join '')</table>" })
 "@
         Set-Content -LiteralPath $file -Value $html -Encoding utf8 -WhatIf:$false
         $file
-    } catch { $null }
+    } catch {
+        # Never silent: the report is the record of what happened (review
+        # 2bd64c0, setup finding 28).
+        Write-Host ('    ' + (Paint '33' '!!') + "  The run report could not be saved: $($_.Exception.Message) Copy this window's text if you need a record.")
+        $null
+    }
 }
 
 #endregion
@@ -427,7 +434,21 @@ function Read-Name([string] $Prompt, [string] $Suggested, [string] $Pattern, [st
 function Confirm-Plan([object[]] $Plan) {
     $script:Run.Plan = $Plan
     Write-Title 'The plan'
-    ($Plan | Format-Table -AutoSize | Out-String).Trim() -split "`r?`n" | ForEach-Object { Write-Host "    $_" }
+    # Each line in full, wrapped to the window: nothing is cut off before you
+    # approve it (review 2bd64c0, setup finding 20).
+    $width = [math]::Max(60, $Host.UI.RawUI.WindowSize.Width - 4)
+    $pad = [math]::Max(6, ($Plan | ForEach-Object { "$($_.Action)".Length } | Measure-Object -Maximum).Maximum) + 2
+    $itemPad = [math]::Max(4, ($Plan | ForEach-Object { "$($_.Item)".Length } | Measure-Object -Maximum).Maximum) + 2
+    foreach ($p in $Plan) {
+        $room = [math]::Max(20, $width - 4 - $pad - $itemPad)
+        $words = "$($p.Detail)" -split ' '; $lines = @(); $line = ''
+        foreach ($w in $words) {
+            if ($line -and ($line.Length + 1 + $w.Length) -gt $room) { $lines += $line; $line = $w } else { $line = if ($line) { "$line $w" } else { $w } }
+        }
+        $lines += $line
+        Write-Host ("    " + "$($p.Action)".PadRight($pad) + "$($p.Item)".PadRight($itemPad) + $lines[0])
+        foreach ($l in $lines | Select-Object -Skip 1) { Write-Host ("    " + ''.PadRight($pad + $itemPad) + $l) }
+    }
     Write-Host ''
     if ($WhatIfPreference) { Complete-Run 'Nothing changed (-WhatIf)'; return $false }
     if (-not $Yes -and -not (Read-Answer '  Type Y to make these changes')) { Complete-Run 'Stopped: nothing changed'; return $false }
@@ -498,9 +519,12 @@ function Select-CapableModels([object[]] $Catalogue, [string] $Format, [string] 
     $ok | Where-Object { (Get-NameVersion $_.name).Major -eq $newestGen } | Group-Object { Get-Family $_.name } | ForEach-Object {
         $newestName = $_.Group | Sort-Object { $v = Get-NameVersion $_.name; $v.Major * 100 + $v.Minor } -Descending |
             Select-Object -First 1 -ExpandProperty name
-        # Of that model's versions, one hosted in Azure first, then the newest.
+        # Of that model's versions: one offered in the chosen processing kind
+        # first (review 2bd64c0, setup finding 27), then one hosted in Azure,
+        # then the newest.
         $pick = $_.Group | Where-Object name -eq $newestName |
-            Sort-Object { if (Test-OutsideAzure $_.format $_.version) { 0 } else { 1 } }, { Get-VersionKey $_.version } -Descending |
+            Sort-Object { if ($_.skus | Where-Object name -eq $Sku) { 1 } else { 0 } },
+                { if (Test-OutsideAzure $_.format $_.version) { 0 } else { 1 } }, { Get-VersionKey $_.version } -Descending |
             Select-Object -First 1
         $s = $pick.skus | Where-Object name -eq $Sku | Select-Object -First 1
         [pscustomobject]@{
@@ -539,7 +563,9 @@ if ($ResourceName) {
     $account = Find-Az cognitiveservices account show --name $ResourceName --resource-group $ResourceGroup --subscription $Target.Sub
 } else {
     $tagged = @(Invoke-Az resource list --tag "$PackTag=foundry" --query "[?type=='Microsoft.CognitiveServices/accounts']" --subscription $Target.Sub)
-    $ours = @($tagged | Where-Object { Get-RoleHolders $_.id $FoundryUser | Where-Object { $_.properties.principalId -eq $group.id } })
+    # The role is on the resource, or only on the product's project in your
+    # organisation's own resource (decision #147).
+    $ours = @($tagged | Where-Object { $r = $_; @($r.id) + @(if ($r.tags.'osd365io-project') { "$($r.id)/projects/$($r.tags.'osd365io-project')" }) | Where-Object { Get-RoleHolders $_ $FoundryUser | Where-Object { $_.properties.principalId -eq $group.id } } })
     if ($ours.Count -gt 1) { throw "$($ours.Count) Foundry resources are set up for this packagers group ($($ours.name -join ', ')). Run again with -ResourceName to choose one." }
     if ($ours.Count -eq 1) { $pick = $ours[0] }
     elseif ($tagged.Count -gt 1) { throw "$($tagged.Count) Foundry resources carry the OSD365 tag ($($tagged.name -join ', ')). Run again with -ResourceName to choose one." }
@@ -612,6 +638,19 @@ if ($account) {
             [pscustomobject]@{ Name = $_.name; Model = $_.properties.model.name; Version = $_.properties.model.version; Format = $_.properties.model.format
                 Sku = $_.sku.name; State = $_.properties.provisioningState
                 OutsideAzure = Test-OutsideAzure $_.properties.model.format $_.properties.model.version } })
+    # A tag can be changed by anyone allowed to tag the resource, so it alone
+    # never makes a resource "ours": one holding other projects, or
+    # deployments this setup would not have named, is treated as your
+    # organisation's own (review 2bd64c0, setup finding 6).
+    if (-not $shared) {
+        $others = @(Invoke-Az cognitiveservices account project list --name $ResourceName --resource-group $ResourceGroup --subscription $Target.Sub |
+                ForEach-Object { ($_.name -split '/')[-1] } | Where-Object { $_ -ne $ProjectName })
+        $others += @($deps | Where-Object { $_.Name -ne $_.Model -and $_.Name -notmatch '-osd365io(-\d+)?$' } | ForEach-Object Name)
+        if ($others) {
+            $shared = $true
+            Write-Warn "This resource holds things this setup did not make ($($others -join ', ')), so it is treated as your organisation's own: its keys and deployments are left as they are."
+        }
+    }
 }
 
 if (-not $Yes -and -not $projectAsked -and (-not $account -or -not $project -or -not $Processing)) { Write-Note 'Questions: press Enter to accept each suggestion.' }
@@ -696,7 +735,12 @@ $work = foreach ($m in $chosen) {
     $deployment = $m.Name
     $action = if ($same) { $deployment = $same.Name; 'Keep' }
               elseif (-not $d) { 'Deploy' }
-              elseif ($shared) { $deployment = "$($m.Name)-osd365io"; if ($deps.Name -contains $deployment) { 'Retry' } else { 'Deploy' } }
+              elseif ($shared) {
+                  # A name is never taken over in your resource, even one
+                  # that looks like ours: the first free one is used.
+                  $deployment = "$($m.Name)-osd365io"; $n = 1
+                  while ($deps.Name -contains $deployment) { $n++; $deployment = "$($m.Name)-osd365io-$n" }
+                  'Deploy' }
               elseif ($d.State -ne 'Succeeded') { 'Retry' } else { 'Update' }
     $m | Add-Member -NotePropertyName Action -NotePropertyValue $action -PassThru |
         Add-Member -NotePropertyName Deployment -NotePropertyValue $deployment -PassThru
@@ -741,7 +785,7 @@ if ($newClaude -and -not $WhatIfPreference) {
     $plan += [pscustomobject]@{ Action = 'Accept'; Item = 'Marketplace'; Detail = "Anthropic's offer for $OrganisationName ($Industry, $($CountryCode.ToUpper()))" }
 }
 if ($shared) { $plan += [pscustomobject]@{ Action = 'Add'; Item = 'Tags'; Detail = 'osd365io tags on the resource, so the pack can find it again' } }
-$plan += [pscustomobject]@{ Action = 'Grant'; Item = 'Access'; Detail = "$($group.displayName): Foundry User on the Foundry resource" }
+$plan += [pscustomobject]@{ Action = 'Grant'; Item = 'Access'; Detail = $(if ($shared) { "$($group.displayName): Foundry User on the project $ProjectName only, never the rest of your resource" } else { "$($group.displayName): Foundry User on the Foundry resource" }) }
 if (-not (Confirm-Plan $plan)) { return }
 
 #endregion
@@ -812,9 +856,15 @@ function Wait-Deployment([string] $Path) {
 $failed = @()
 foreach ($r in $remove) {
     $path = "$($account.id)/deployments/$($r.Name)?$FoundryApi"
-    Invoke-Arm DELETE $path | Out-Null
-    Wait-Deployment $path | Out-Null
-    Write-Done "Removed: $($r.Name) (hosted outside Azure)"
+    try {
+        Invoke-Arm DELETE $path | Out-Null
+        $state = Wait-Deployment $path
+        if ($state -ne 'Gone') { throw "It is still there ($state)." }
+        Write-Done "Removed: $($r.Name) (hosted outside Azure)"
+    } catch {
+        $failed += $r.Name
+        Write-Warn "$($r.Name) (hosted outside Azure) could not be removed: $($_.Exception.Message) Remove it in the Foundry portal, or run this script again."
+    }
 }
 foreach ($m in $work) {
     if ($m.Action -eq 'Keep') { Write-Done "Already deployed: $($m.Deployment)"; continue }
@@ -829,7 +879,11 @@ foreach ($m in $work) {
     }
     try {
         # A deployment changing its kind, or one that failed, is replaced.
-        if ($m.Action -in 'Retry', 'Update') { Invoke-Arm DELETE $path | Out-Null; Wait-Deployment $path | Out-Null }
+        if ($m.Action -in 'Retry', 'Update') {
+            Invoke-Arm DELETE $path | Out-Null
+            $gone = Wait-Deployment $path
+            if ($gone -ne 'Gone') { throw "The earlier deployment could not be removed first ($gone)." }
+        }
         Invoke-Arm PUT $path $body | Out-Null
         $state = Wait-Deployment $path
         if ($state -ne 'Succeeded') { throw "The deployment ended as $state." }
@@ -848,9 +902,20 @@ Complete-Step
 #region 7. Access ------------------------------------------------------------------
 
 Start-Step 'Access for the packagers group'
-# Given on the Foundry resource, so it covers the project and every model,
-# including Claude's own address (which belongs to the resource, not the project).
-Grant-Role $FoundryUser 'Foundry User' $account.id $group
+if ($shared) {
+    # Your organisation's own resource: on the product's project only, so
+    # packagers reach no other project, deployment or key (decision #147).
+    # Every model is used through the project's address.
+    Grant-Role $FoundryUser "Foundry User on the project $ProjectName" "$($account.id)/projects/$ProjectName" $group
+    foreach ($o in Get-RoleHolders $account.id $FoundryUser | Where-Object { $_.properties.principalId -eq $group.id }) {
+        Invoke-Arm DELETE "$($o.id)?api-version=2022-04-01" | Out-Null
+        Write-Done "Removed the packagers group's access to the rest of the resource"
+    }
+} else {
+    # A resource this setup made for packaging alone: on the whole resource
+    # (decision #131).
+    Grant-Role $FoundryUser 'Foundry User' $account.id $group
+}
 Write-Note 'Access can take a few minutes to reach packagers who are already signed in.'
 Complete-Step
 
@@ -872,5 +937,6 @@ Complete-Run $(if ($failed) { 'Done, with models to fix' } else { 'Done' }) ([or
     Write-Warn $_.Exception.Message
     Complete-Step 'failed'
     Complete-Run 'Stopped with an error' $null @('Fix the problem above and run this script again: it continues from where it stopped.')
-    exit 1
+    # Run from memory (decision #146): exit would close Cloud Shell itself.
+    $global:LASTEXITCODE = 1; return
 }

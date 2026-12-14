@@ -9,7 +9,9 @@ https://osd365.com/installer-orchestrator-documentation/
 
 Each part's page gives one line to paste into Cloud Shell. That line
 downloads the script from this repository at a fixed version, checks its
-SHA-256 fingerprint, and runs it only if the fingerprint matches.
+SHA-256 fingerprint, and runs it only if the fingerprint matches, in
+memory, without saving it. Later runs (part 4 after identity validation,
+part 5 with -RequireSigning) have checked lines of their own.
 
 | Script | Part |
 | --- | --- |

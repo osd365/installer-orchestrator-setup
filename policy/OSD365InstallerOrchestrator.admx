@@ -51,6 +51,13 @@
       <disabledValue><decimal value="0" /></disabledValue>
     </policy>
 
+    <policy name="AllowUntrustedInstallers" class="Machine" displayName="$(string.AllowUntrustedInstallers)" explainText="$(string.AllowUntrustedInstallers_Help)" key="Software\Policies\OSD365 Installer Orchestrator" valueName="AllowUntrustedInstallers">
+      <parentCategory ref="Cat_Devices" />
+      <supportedOn ref="SUPPORTED_Windows10" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+
     <policy name="PrivateTrustIdentities" class="Machine" displayName="$(string.PrivateTrustIdentities)" explainText="$(string.PrivateTrustIdentities_Help)" presentation="$(presentation.PrivateTrustIdentities)" key="Software\Policies\OSD365 Installer Orchestrator">
       <parentCategory ref="Cat_Devices" />
       <supportedOn ref="SUPPORTED_Windows10" />

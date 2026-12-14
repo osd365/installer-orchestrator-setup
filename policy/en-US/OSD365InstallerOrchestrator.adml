@@ -79,6 +79,20 @@ Applies to: packagers' computers only.</string>
 
       <string id="Trust_public">Public Trust</string>
       <string id="Trust_private">Private Trust</string>
+      <string id="AllowUntrustedInstallers">Allow installers that are not signed by a trusted source</string>
+      <string id="AllowUntrustedInstallers_Help">Whether OSD365 packages may run on this device when they are not signed, or are signed by a source this device does not trust (for example a test certificate).
+
+By default a package runs only when its signature is fully trusted: Windows trusts it, or it is your organisation's own Private Trust signature listed in "Trust your organisation's Private Trust signatures".
+
+If you enable this setting, packages that are not signed, or are signed by a source this device does not trust, also run, and their log says so. Use it only on test computers.
+
+If you disable this setting, such packages never run, even when they are started with -AllowUntrusted.
+
+If you do not configure this setting, such packages run only when started with -AllowUntrusted.
+
+A package whose signature is broken, altered or distrusted never runs, whatever this setting says.
+
+Applies to: every device that runs OSD365 packages.</string>
       <string id="PrivateTrustIdentities">Trust your organisation's Private Trust signatures</string>
       <string id="PrivateTrustIdentities_Help">Only for organisations that sign packages with an Azure Artifact Signing Private Trust certificate profile. Windows does not trust Private Trust signatures by itself.
 

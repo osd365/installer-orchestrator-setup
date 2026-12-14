@@ -35,8 +35,9 @@
     No certificate or key ever leaves Microsoft's service: packages are
     signed there, and each certificate lasts only a few days.
 
-    Public Trust (the default, and recommended) is trusted by every Windows
-    device. Private Trust is for organisations that sign only for their own
+    Public Trust (the default, and recommended) chains to a root every
+    Windows device already trusts; your application control policies still
+    decide what may run. Private Trust is for organisations that sign only for their own
     devices: its signatures are trusted where your device policy names your
     organisation's Private Trust identity, which this script shows you at
     the end. Choose with -Trust, or answer when asked.
@@ -194,7 +195,8 @@ function Save-RunReport {
     try {
         $dir = Join-Path $HOME 'osd365io-setup-reports'
         New-Item -ItemType Directory -Force -Path $dir -WhatIf:$false | Out-Null
-        $file = Join-Path $dir ("{0}-{1:yyyyMMdd-HHmmss}.html" -f $script:Run.Part, $script:Run.Started)
+        # A short random part keeps two runs started in the same second apart.
+        $file = Join-Path $dir ("{0}-{1:yyyyMMdd-HHmmss}-{2}.html" -f $script:Run.Part, $script:Run.Started, [guid]::NewGuid().ToString('N').Substring(0, 6))
         $h = { param($t) [System.Net.WebUtility]::HtmlEncode([string]$t) }
         $steps = foreach ($s in $script:Run.Steps) {
             $notes = foreach ($n in $s.Notes) {
@@ -232,7 +234,12 @@ $(if ($plan) { "<h2>The plan</h2><table>$($plan -join '')</table>" })
 "@
         Set-Content -LiteralPath $file -Value $html -Encoding utf8 -WhatIf:$false
         $file
-    } catch { $null }
+    } catch {
+        # Never silent: the report is the record of what happened (review
+        # 2bd64c0, setup finding 28).
+        Write-Host ('    ' + (Paint '33' '!!') + "  The run report could not be saved: $($_.Exception.Message) Copy this window's text if you need a record.")
+        $null
+    }
 }
 
 #endregion
@@ -400,7 +407,21 @@ function Read-Name([string] $Prompt, [string] $Suggested, [string] $Pattern, [st
 function Confirm-Plan([object[]] $Plan) {
     $script:Run.Plan = $Plan
     Write-Title 'The plan'
-    ($Plan | Format-Table -AutoSize | Out-String).Trim() -split "`r?`n" | ForEach-Object { Write-Host "    $_" }
+    # Each line in full, wrapped to the window: nothing is cut off before you
+    # approve it (review 2bd64c0, setup finding 20).
+    $width = [math]::Max(60, $Host.UI.RawUI.WindowSize.Width - 4)
+    $pad = [math]::Max(6, ($Plan | ForEach-Object { "$($_.Action)".Length } | Measure-Object -Maximum).Maximum) + 2
+    $itemPad = [math]::Max(4, ($Plan | ForEach-Object { "$($_.Item)".Length } | Measure-Object -Maximum).Maximum) + 2
+    foreach ($p in $Plan) {
+        $room = [math]::Max(20, $width - 4 - $pad - $itemPad)
+        $words = "$($p.Detail)" -split ' '; $lines = @(); $line = ''
+        foreach ($w in $words) {
+            if ($line -and ($line.Length + 1 + $w.Length) -gt $room) { $lines += $line; $line = $w } else { $line = if ($line) { "$line $w" } else { $w } }
+        }
+        $lines += $line
+        Write-Host ("    " + "$($p.Action)".PadRight($pad) + "$($p.Item)".PadRight($itemPad) + $lines[0])
+        foreach ($l in $lines | Select-Object -Skip 1) { Write-Host ("    " + ''.PadRight($pad + $itemPad) + $l) }
+    }
     Write-Host ''
     if ($WhatIfPreference) { Complete-Run 'Nothing changed (-WhatIf)'; return $false }
     if (-not $Yes -and -not (Read-Answer '  Type Y to make these changes')) { Complete-Run 'Stopped: nothing changed'; return $false }
@@ -432,7 +453,7 @@ $Signer = '2837e146-70d7-4cfd-ad55-7efa6464f958'
 function Read-Trust {
     if ($script:TrustGiven -or $Yes -or ($account -and $account.tags.'osd365io-trust')) { return $Trust }
     Write-Title 'Public or Private Trust?'
-    Write-Note '1. Public (recommended): every Windows device trusts your packages. Microsoft checks your organisation''s legal details first.'
+    Write-Note '1. Public (recommended): Windows recognises the signature on every device. Microsoft checks your organisation''s legal details first.'
     Write-Note '2. Private: only for packages you deploy to your own devices. Devices trust them through a policy you set, and'
     Write-Note '   Microsoft checks only your Azure tenant. Choose it if you sign with App Control for Business in mind.'
     while ($true) {
@@ -542,6 +563,11 @@ if ($account) {
         $kind = $ProfileTypes.Keys | Where-Object { $ProfileTypes[$_] -eq $pp.profileType }
         if (-not $kind) { throw "The certificate profile '$ProfileName' is $($pp.profileType), which cannot sign packages. Choose another -ProfileName." }
         if ($PSBoundParameters.ContainsKey('Trust') -and $kind -ne $Trust) { throw "The certificate profile '$ProfileName' is $kind Trust, not $Trust Trust. Choose another -ProfileName." }
+        # A validation named on the command line must be the one the profile
+        # was made from (review 2bd64c0, setup finding 9).
+        if ($IdentityValidationId -and "$($pp.identityValidationId)" -ne $IdentityValidationId) {
+            throw "The certificate profile '$ProfileName' was made from identity validation $($pp.identityValidationId), not $IdentityValidationId. Choose another -ProfileName, or leave out -IdentityValidationId to keep it."
+        }
         $Trust = $kind
         if ($pp.provisioningState -ne 'Succeeded' -or ($pp.status -and $pp.status -ne 'Active')) { Write-Warn "The certificate profile '$ProfileName' is $($pp.provisioningState) $($pp.status), so signing may fail until it is active." }
         Write-Done "Found the certificate profile: $ProfileName ($Trust Trust)"
@@ -651,7 +677,13 @@ if (-not $certProfile -and -not $IdentityValidationId) {
     $claims = (Get-Token 'arm').Split('.')[1].Replace('-', '+').Replace('_', '/')
     $claims = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($claims + '=' * ((4 - $claims.Length % 4) % 4))) | ConvertFrom-Json
     if (-not (Get-RoleHolders $account.id $verifier | Where-Object { $_.properties.principalId -eq $claims.oid })) {
-        if (-not $Yes -and (Read-Answer "    Give yourself ($($Target.User)) the Artifact Signing Identity Verifier role on this account, to request validation? Type Y")) {
+        # Said plainly: the role lasts, covers the whole account and lets its
+        # holder renew and delete validations too (review 2bd64c0, setup
+        # finding 23).
+        Write-Note 'Requesting identity validation needs the Artifact Signing Identity Verifier role. It stays until'
+        Write-Note 'you remove it, covers every validation in this account, and also lets its holder renew and delete'
+        Write-Note 'validations. Remove it in Access control (IAM) once validation is complete if you prefer.'
+        if (-not $Yes -and (Read-Answer "    Give yourself ($($Target.User)) the Artifact Signing Identity Verifier role on this account? Type Y")) {
             $body = @{ properties = @{ roleDefinitionId = "/subscriptions/$($Target.Sub)/providers/Microsoft.Authorization/roleDefinitions/$verifier"; principalId = $claims.oid; principalType = 'User' } }
             Invoke-Arm PUT "$($account.id)/providers/Microsoft.Authorization/roleAssignments/$([guid]::NewGuid())?api-version=2022-04-01" $body | Out-Null
             Write-Done "You have Artifact Signing Identity Verifier on $AccountName (it can take a few minutes to apply)"
@@ -664,13 +696,14 @@ if (-not $certProfile -and -not $IdentityValidationId) {
     Write-Note "2. Choose Objects > Identity validations > New identity > Organization > $Trust."
     if ($Trust -eq 'Public') { Write-Note '3. Enter your organisation''s legal details exactly as registered, and submit.' }
     else { Write-Note '3. Fill in the form. The Organizational unit (for example Application Packaging) appears in the certificate''s name.' }
-    Write-Note '4. When the status shows Completed, copy its Identity validation ID and run:'
-    Write-Note '       ./4-Signing.ps1 -IdentityValidationId <the ID>'
+    Write-Note '4. When the status shows Completed, copy its Identity validation ID and run part 4 again'
+    Write-Note '   with -IdentityValidationId <the ID>: the Azure Artifact Signing page of the setup'
+    Write-Note '   documentation has the line to paste.'
     Write-Note 'Validation can take from a day to a few weeks. Everything else in setup can go ahead meanwhile.'
     Complete-Run 'Waiting for identity validation' ([ordered]@{
             'Signing account'     = "$AccountName ($Location)"
             'Certificate profile' = "$ProfileName (made on the second run)"
-        }) @('Request identity validation in the Azure portal, as above.', 'When it is Completed: ./4-Signing.ps1 -IdentityValidationId <the ID>')
+        }) @('Request identity validation in the Azure portal, as above.', 'When it is Completed, run part 4 again with -IdentityValidationId <the ID>, using the second line on the Azure Artifact Signing page of the setup documentation.')
     return
 }
 
@@ -701,22 +734,43 @@ Complete-Step
 #endregion
 #region 7. Summary ------------------------------------------------------------------------
 
-# Private Trust: the value devices are told to trust (decisions #138, #139),
-# read from the profile's current certificate. Each certificate carries two:
-# the identity validation's, shared by every Private profile made from it,
-# listed first; and this profile's own, listed last. Only the profile's own
-# is shown, so devices trust exactly what packagers sign and nothing else
-# your organisation signs with the same validation.
-function Get-ProfileIdentity($Profile) {
-    $values = @("$(@($Profile.properties.certificates)[0].enhancedKeyUsage)".Split(',') |
-            ForEach-Object { $_.Trim() } | Where-Object { $_ -like '1.3.6.1.4.1.311.97.1.3.1.*' })
-    if ($values.Count -ge 2) { $values[-1] }
+# Private Trust: the value devices are told to trust (decisions #138, #139).
+# Each Private certificate carries two: the identity validation's, shared by
+# every profile made from that validation, and the profile's own. Which is
+# which is worked out from your tenant ID, or else from the account's other
+# profiles made from the same
+# validation (a CI Policy profile carries the validation's value under
+# 1.3.6.1.4.1.311.97.1.4.1.), never from the order alone (review 2bd64c0,
+# signing finding 3). With no other such profile, the validation's value is
+# carried by this profile alone, so either value trusts only it; the last
+# one is taken, and part 5 checks again on every run.
+function Get-ProfileIdentity($AccountId, $Profile) {
+    $prefix = '1.3.6.1.4.1.311.97.1.3.1.'
+    # The numbers after the Private Trust (1.3.1) or CI Policy (1.4.1) prefix.
+    $tails = { param($p, [string[]] $Kinds) @("$(@($p.properties.certificates)[0].enhancedKeyUsage)".Split(',') | ForEach-Object { $_.Trim() } |
+                Where-Object { $k = $_; $Kinds | Where-Object { $k.StartsWith("1.3.6.1.4.1.311.97.$_.") } } | ForEach-Object { ($_ -split '\.', 12)[11] }) }
+    $own = @(& $tails $Profile '1.3.1')
+    if ($own.Count -ne 2) { return }
+    # The validation's value is your tenant ID written as eight numbers (seen
+    # on Microsoft's certificates, 14 Dec 2026): when exactly one value is
+    # that, the other is the profile's own.
+    $hex = ([guid]$Target.Tenant).ToString('N')
+    $tenantTail = (0..7 | ForEach-Object { [Convert]::ToInt32($hex.Substring($_ * 4, 4), 16) }) -join '.'
+    $notTenant = @($own | Where-Object { $_ -ne $tenantTail })
+    if ($notTenant.Count -eq 1) { return "$prefix$($notTenant[0])" }
+    $siblings = @((Invoke-Arm GET "$AccountId/certificateProfiles?api-version=2025-10-13").value |
+            Where-Object { $_.name -ne $Profile.name -and $_.properties.identityValidationId -eq $Profile.properties.identityValidationId })
+    $shared = @($siblings | ForEach-Object { & $tails $_ @('1.3.1', '1.4.1') } | Where-Object { $_ -in $own } | Select-Object -Unique)
+    if ($shared.Count -eq 1) { return "$prefix$(@($own | Where-Object { $_ -ne $shared[0] })[0])" }
+    if ($shared.Count -gt 1) { return }   # both values shared: cannot tell, so neither is offered
+    if ($siblings | Where-Object { @($_.properties.certificates).Count }) { return }   # nothing shared with a sibling: unexpected, so neither
+    "$prefix$($own[-1])"
 }
 $identities = @()
 if ($Trust -eq 'Private') {
     $liveProfile = Find-Az resource show --ids $certProfile.id --subscription $Target.Sub
     if (-not $liveProfile) { $liveProfile = $certProfile }
-    $identities = @(Get-ProfileIdentity $liveProfile)
+    $identities = @(Get-ProfileIdentity $account.id $liveProfile)
     Start-Step 'Private Trust identity value, for your devices'
     if ($identities) {
         Write-Note 'Devices trust these packages only where the Intune or Group Policy setting'
@@ -724,9 +778,9 @@ if ($Trust -eq 'Private') {
         Write-Note 'certificate profile alone, so other Private profiles in your organisation stay untrusted:'
         $identities | ForEach-Object { Write-Done $_ }
     } else {
-        Write-Warn 'The profile has no certificate yet. Run this script again in a few minutes to see the value.'
+        Write-Warn 'The identity value could not be read from the profile''s certificate. A new profile gets its first certificate within a few minutes: run this script again then. Part 5 will not write the connection file without it.'
     }
-    Complete-Step
+    Complete-Step $(if ($identities) { 'done' } else { 'warning' })
 }
 
 $summary = [ordered]@{
@@ -743,5 +797,6 @@ Complete-Run 'Done' $summary @(@('Run 5-Connect-Packagers.ps1.') + @(if ($Trust 
     Write-Warn $_.Exception.Message
     Complete-Step 'failed'
     Complete-Run 'Stopped with an error' $null @('Fix the problem above and run this script again: it continues from where it stopped.')
-    exit 1
+    # Run from memory (decision #146): exit would close Cloud Shell itself.
+    $global:LASTEXITCODE = 1; return
 }

@@ -187,7 +187,8 @@ function Save-RunReport {
     try {
         $dir = Join-Path $HOME 'osd365io-setup-reports'
         New-Item -ItemType Directory -Force -Path $dir -WhatIf:$false | Out-Null
-        $file = Join-Path $dir ("{0}-{1:yyyyMMdd-HHmmss}.html" -f $script:Run.Part, $script:Run.Started)
+        # A short random part keeps two runs started in the same second apart.
+        $file = Join-Path $dir ("{0}-{1:yyyyMMdd-HHmmss}-{2}.html" -f $script:Run.Part, $script:Run.Started, [guid]::NewGuid().ToString('N').Substring(0, 6))
         $h = { param($t) [System.Net.WebUtility]::HtmlEncode([string]$t) }
         $steps = foreach ($s in $script:Run.Steps) {
             $notes = foreach ($n in $s.Notes) {
@@ -225,7 +226,12 @@ $(if ($plan) { "<h2>The plan</h2><table>$($plan -join '')</table>" })
 "@
         Set-Content -LiteralPath $file -Value $html -Encoding utf8 -WhatIf:$false
         $file
-    } catch { $null }
+    } catch {
+        # Never silent: the report is the record of what happened (review
+        # 2bd64c0, setup finding 28).
+        Write-Host ('    ' + (Paint '33' '!!') + "  The run report could not be saved: $($_.Exception.Message) Copy this window's text if you need a record.")
+        $null
+    }
 }
 
 #endregion
@@ -393,7 +399,21 @@ function Read-Name([string] $Prompt, [string] $Suggested, [string] $Pattern, [st
 function Confirm-Plan([object[]] $Plan) {
     $script:Run.Plan = $Plan
     Write-Title 'The plan'
-    ($Plan | Format-Table -AutoSize | Out-String).Trim() -split "`r?`n" | ForEach-Object { Write-Host "    $_" }
+    # Each line in full, wrapped to the window: nothing is cut off before you
+    # approve it (review 2bd64c0, setup finding 20).
+    $width = [math]::Max(60, $Host.UI.RawUI.WindowSize.Width - 4)
+    $pad = [math]::Max(6, ($Plan | ForEach-Object { "$($_.Action)".Length } | Measure-Object -Maximum).Maximum) + 2
+    $itemPad = [math]::Max(4, ($Plan | ForEach-Object { "$($_.Item)".Length } | Measure-Object -Maximum).Maximum) + 2
+    foreach ($p in $Plan) {
+        $room = [math]::Max(20, $width - 4 - $pad - $itemPad)
+        $words = "$($p.Detail)" -split ' '; $lines = @(); $line = ''
+        foreach ($w in $words) {
+            if ($line -and ($line.Length + 1 + $w.Length) -gt $room) { $lines += $line; $line = $w } else { $line = if ($line) { "$line $w" } else { $w } }
+        }
+        $lines += $line
+        Write-Host ("    " + "$($p.Action)".PadRight($pad) + "$($p.Item)".PadRight($itemPad) + $lines[0])
+        foreach ($l in $lines | Select-Object -Skip 1) { Write-Host ("    " + ''.PadRight($pad + $itemPad) + $l) }
+    }
     Write-Host ''
     if ($WhatIfPreference) { Complete-Run 'Nothing changed (-WhatIf)'; return $false }
     if (-not $Yes -and -not (Read-Answer '  Type Y to make these changes')) { Complete-Run 'Stopped: nothing changed'; return $false }
@@ -532,8 +552,19 @@ if ($app) {
         throw "The app registration '$($app.displayName)' carries the OSD365 tag but has $($problems -join ', '), which this setup never creates, so it may not be the one this setup made. Check it in the Entra admin centre: remove those, or remove its tag and run again to create a new one."
     }
     Write-Done "Found the app registration: $($app.displayName)"
-    foreach ($o in @((Invoke-Graph GET "/applications/$($app.id)/owners?`$select=displayName,userPrincipalName").value)) {
-        Write-Warn "Owner of the app registration: $($o.displayName) $($o.userPrincipalName). Owners can change it; remove any you do not expect."
+    # Owners can change the app at any time, after consent too: each is in the
+    # plan and offered for removal (review 2bd64c0, setup finding 5).
+    $appOwners = @((Invoke-Graph GET "/applications/$($app.id)/owners?`$select=id,displayName,userPrincipalName").value)
+    foreach ($o in $appOwners) {
+        Write-Warn "Owner of the app registration: $($o.displayName) $($o.userPrincipalName). Owners can change it, for example add a secret, at any time."
+    }
+    # Permissions granted to the app beyond the three this setup gives,
+    # whether for the organisation or for one person, are taken away
+    # (review 2bd64c0, setup finding 11).
+    if ($sp0) {
+        $wantedIds = @($Wanted | ForEach-Object { (Get-ServicePrincipal $_.AppId).id } | Where-Object { $_ })
+        $extraGrants = @((Invoke-Graph GET "/oauth2PermissionGrants?`$filter=clientId eq '$($sp0.id)'").value |
+                Where-Object { $_.consentType -ne 'AllPrincipals' -or $_.resourceId -notin $wantedIds })
     }
 } else {
     Write-Note 'No app registration yet: one will be created.'
@@ -581,7 +612,9 @@ if ($group) {
         Write-Warn "Owner of the group: $($o.displayName) $($o.userPrincipalName). Owners can add packagers."
     }
     $nested = @((Invoke-Graph GET "/groups/$($group.id)/members/microsoft.graph.group?`$select=displayName").value)
-    if ($nested) { Write-Warn "Groups nested inside it ($($nested.displayName -join ', ')): their members cannot sign in to the app. Add people directly." }
+    # Azure passes a group's roles on to nested groups, but app sign-in does
+    # not (review 2bd64c0, setup finding 7).
+    if ($nested) { Write-Warn "Groups nested inside it ($($nested.displayName -join ', ')): their members get the packagers' Azure access (storage, AI and signing) but cannot sign in to the app, and their owners can add people to it. Add packagers directly and remove the nested groups." }
 } else {
     Write-Note "No group called '$PackagersGroupName' yet: one will be created."
 }
@@ -590,6 +623,8 @@ if ($AddMember -and $synced) {
     $AddMember = @()
 }
 
+if (-not $appOwners) { $appOwners = @() }
+if (-not $extraGrants) { $extraGrants = @() }
 $otherAssigned = @()
 if ($sp0) {
     $otherAssigned = @((Invoke-Graph GET "/servicePrincipals/$($sp0.id)/appRoleAssignedTo").value | Where-Object { -not $group -or $_.principalId -ne $group.id })
@@ -609,6 +644,8 @@ $plan = @(
 if ($AddMember) { $plan += [pscustomobject]@{ Action = 'Add'; Item = 'Direct members'; Detail = $AddMember -join ', ' } }
 $plan += [pscustomobject]@{ Action = 'Set'; Item = 'Sign-in'; Detail = 'Only direct members of the packagers group (assignment required)' }
 foreach ($o in $otherAssigned) { $plan += [pscustomobject]@{ Action = 'Ask'; Item = 'Other assignment'; Detail = "$($o.principalDisplayName) can also sign in: you will be asked whether to remove it" } }
+foreach ($o in $appOwners) { $plan += [pscustomobject]@{ Action = 'Ask'; Item = 'App owner'; Detail = "$($o.displayName) $($o.userPrincipalName) can change the app: you will be asked whether to remove them" } }
+if ($extraGrants) { $plan += [pscustomobject]@{ Action = 'Remove'; Item = 'Other permissions'; Detail = "$($extraGrants.Count) permission grant(s) this setup does not give, for the organisation or for single people" } }
 if (-not (Confirm-Plan $plan)) { return }
 
 #endregion
@@ -672,6 +709,16 @@ foreach ($w in $Wanted) {
         Invoke-WithRetry { Invoke-Graph POST '/oauth2PermissionGrants' @{ clientId = $sp.id; consentType = 'AllPrincipals'; resourceId = $w.Sp.id; scope = $scope } } | Out-Null
     }
     Write-Done "Consent given: $($w.Name), $scope"
+}
+foreach ($g in $extraGrants) {
+    Invoke-Graph DELETE "/oauth2PermissionGrants/$($g.id)" | Out-Null
+    Write-Done "Removed a permission grant this setup does not give: $($g.scope)"
+}
+foreach ($o in $appOwners) {
+    if (-not $Yes -and (Read-Answer "    Remove $($o.displayName) as an owner of the app registration? Type Y to remove, or press Enter to keep")) {
+        Invoke-Graph DELETE "/applications/$($app.id)/owners/$($o.id)/`$ref" | Out-Null
+        Write-Done "Removed owner: $($o.displayName)"
+    }
 }
 Complete-Step
 
@@ -742,7 +789,8 @@ Complete-Run 'Done' ([ordered]@{
     Write-Warn $_.Exception.Message
     Complete-Step 'failed'
     Complete-Run 'Stopped with an error' $null @('Fix the problem above and run this script again: it continues from where it stopped.')
-    exit 1
+    # Run from memory (decision #146): exit would close Cloud Shell itself.
+    $global:LASTEXITCODE = 1; return
 } finally {
     # End the Graph sign-in however the script ends.
     if (Get-Command Disconnect-MgGraph -ErrorAction SilentlyContinue) { Disconnect-MgGraph -ErrorAction SilentlyContinue | Out-Null }

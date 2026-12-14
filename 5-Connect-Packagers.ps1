@@ -55,7 +55,7 @@
     Report:  Every run saves a run report (HTML) in ~/osd365io-setup-reports.
     Product: OSD365 Installer Orchestrator. Setup pack, part 5.
 #>
-[CmdletBinding()]
+[CmdletBinding(SupportsShouldProcess)]
 param(
     [switch] $RequireSigning,
     [string] $OutputFolder = $HOME,
@@ -140,7 +140,8 @@ function Save-RunReport {
     try {
         $dir = Join-Path $HOME 'osd365io-setup-reports'
         New-Item -ItemType Directory -Force -Path $dir -WhatIf:$false | Out-Null
-        $file = Join-Path $dir ("{0}-{1:yyyyMMdd-HHmmss}.html" -f $script:Run.Part, $script:Run.Started)
+        # A short random part keeps two runs started in the same second apart.
+        $file = Join-Path $dir ("{0}-{1:yyyyMMdd-HHmmss}-{2}.html" -f $script:Run.Part, $script:Run.Started, [guid]::NewGuid().ToString('N').Substring(0, 6))
         $h = { param($t) [System.Net.WebUtility]::HtmlEncode([string]$t) }
         $steps = foreach ($s in $script:Run.Steps) {
             $notes = foreach ($n in $s.Notes) {
@@ -178,7 +179,12 @@ $(if ($plan) { "<h2>The plan</h2><table>$($plan -join '')</table>" })
 "@
         Set-Content -LiteralPath $file -Value $html -Encoding utf8 -WhatIf:$false
         $file
-    } catch { $null }
+    } catch {
+        # Never silent: the report is the record of what happened (review
+        # 2bd64c0, setup finding 28).
+        Write-Host ('    ' + (Paint '33' '!!') + "  The run report could not be saved: $($_.Exception.Message) Copy this window's text if you need a record.")
+        $null
+    }
 }
 
 #endregion
@@ -346,7 +352,21 @@ function Read-Name([string] $Prompt, [string] $Suggested, [string] $Pattern, [st
 function Confirm-Plan([object[]] $Plan) {
     $script:Run.Plan = $Plan
     Write-Title 'The plan'
-    ($Plan | Format-Table -AutoSize | Out-String).Trim() -split "`r?`n" | ForEach-Object { Write-Host "    $_" }
+    # Each line in full, wrapped to the window: nothing is cut off before you
+    # approve it (review 2bd64c0, setup finding 20).
+    $width = [math]::Max(60, $Host.UI.RawUI.WindowSize.Width - 4)
+    $pad = [math]::Max(6, ($Plan | ForEach-Object { "$($_.Action)".Length } | Measure-Object -Maximum).Maximum) + 2
+    $itemPad = [math]::Max(4, ($Plan | ForEach-Object { "$($_.Item)".Length } | Measure-Object -Maximum).Maximum) + 2
+    foreach ($p in $Plan) {
+        $room = [math]::Max(20, $width - 4 - $pad - $itemPad)
+        $words = "$($p.Detail)" -split ' '; $lines = @(); $line = ''
+        foreach ($w in $words) {
+            if ($line -and ($line.Length + 1 + $w.Length) -gt $room) { $lines += $line; $line = $w } else { $line = if ($line) { "$line $w" } else { $w } }
+        }
+        $lines += $line
+        Write-Host ("    " + "$($p.Action)".PadRight($pad) + "$($p.Item)".PadRight($itemPad) + $lines[0])
+        foreach ($l in $lines | Select-Object -Skip 1) { Write-Host ("    " + ''.PadRight($pad + $itemPad) + $l) }
+    }
     Write-Host ''
     if ($WhatIfPreference) { Complete-Run 'Nothing changed (-WhatIf)'; return $false }
     if (-not $Yes -and -not (Read-Answer '  Type Y to make these changes')) { Complete-Run 'Stopped: nothing changed'; return $false }
@@ -407,8 +427,9 @@ function Find-Part([string] $Part, [string] $Type, [string] $RoleId, [scriptbloc
         Invoke-Az resource list --tag "$PackTag=$Part" --query "[?type=='$Type']" --subscription $s |
             ForEach-Object { $_ | Add-Member -NotePropertyName sub -NotePropertyValue $s -PassThru }
     }
-    $ours = @($tagged | Where-Object { Test-GroupRole (& $Scope $_) $RoleId $_.sub })
-    foreach ($t in $tagged | Where-Object { $_.id -notin $ours.id }) { Write-Note "Not used: $($t.name) carries the OSD365 tag but the packagers group has no access to it." }
+    $ours = @($tagged | Where-Object { $t = $_; @(& $Scope $t) | Where-Object { Test-GroupRole $_ $RoleId $t.sub } })
+    $script:Unused = @($tagged | Where-Object { $_.id -notin $ours.id })
+    foreach ($t in $script:Unused) { Write-Note "Not used: $($t.name) carries the OSD365 tag but the packagers group has no access to it." }
     $ours
 }
 Complete-Step
@@ -437,9 +458,28 @@ if ($app) {
         $group = Invoke-GraphRead "/groups/$($groups[0].principalId)?`$select=id,displayName"
         Write-Done "Packagers group: $($group.displayName) ($($group.id))"
     }
-    foreach ($o in $assigned | Where-Object principalType -ne 'Group') { Write-Warn "$($o.principalDisplayName) is also allowed to sign in directly." }
-    $grants = @(Invoke-GraphRead "/oauth2PermissionGrants?`$filter=clientId eq '$($sp.id)'" | Where-Object consentType -eq 'AllPrincipals')
-    if ($grants.Count -lt 3) { Write-Missing 'Administrator consent is incomplete. Run 1-Organisation.ps1 again.' } else { Write-Done 'Administrator consent given' }
+    # Only the packagers group may sign in (decision #105; review 2bd64c0,
+    # setup finding 12).
+    foreach ($o in $assigned | Where-Object principalType -ne 'Group') { Write-Missing "$($o.principalDisplayName) is also allowed to sign in directly. Run 1-Organisation.ps1 again and remove it." }
+    if (@(Invoke-GraphRead "/applications/$($app.id)/federatedIdentityCredentials").Count) { Write-Missing 'The app registration has federated credentials the setup never adds. Check it in the Entra admin centre, then run 1-Organisation.ps1 again.' }
+    if (@(Invoke-GraphRead "/servicePrincipals/$($sp.id)/appRoleAssignments").Count) { Write-Missing 'The app has application permissions the setup never gives. Check it in the Entra admin centre, then run 1-Organisation.ps1 again.' }
+    # Consent: exactly the three services, each with exactly its permissions,
+    # for the organisation, and nothing else.
+    $wanted = [ordered]@{
+        '00000003-0000-0000-c000-000000000000' = 'DeviceManagementApps.ReadWrite.All Group.ReadWrite.All User.Read'
+        'e406a681-f3d4-42a8-90b6-c2b029497af1' = 'user_impersonation'
+        '18a66f5f-dbdf-4c17-9dd7-1634712a9cbe' = 'user_impersonation'
+    }
+    $grants = @(Invoke-GraphRead "/oauth2PermissionGrants?`$filter=clientId eq '$($sp.id)'")
+    $consentOk = $true
+    foreach ($appId in $wanted.Keys) {
+        $res = Invoke-GraphRead "/servicePrincipals?`$filter=appId eq '$appId'&`$select=id" | Select-Object -First 1
+        $g = @($grants | Where-Object { $res -and $_.resourceId -eq $res.id -and $_.consentType -eq 'AllPrincipals' })
+        $have = (@($g.scope -split ' ' | Where-Object { $_ }) | Sort-Object -Unique) -join ' '
+        if ($g.Count -ne 1 -or $have -ne $wanted[$appId]) { $consentOk = $false }
+    }
+    if (-not $consentOk -or $grants.Count -ne 3) { Write-Missing 'Administrator consent is not exactly what the setup gives (missing, changed, or extra permissions). Run 1-Organisation.ps1 again.' }
+    else { Write-Done 'Administrator consent given, exactly as set up' }
 }
 Complete-Step $(if ($Missing.Count) { 'warning' } else { 'done' })
 if (-not $group) { throw 'The packagers group is needed to check the other parts. Fix part 1 first.' }
@@ -449,7 +489,10 @@ if (-not $group) { throw 'The packagers group is needed to check the other parts
 
 Start-Step 'Part 2: Package storage'
 $before = $Missing.Count
-$storage = @(Find-Part storage Microsoft.Storage/storageAccounts $Roles.Storage { param($r) $r.id })
+# Packagers' access is on the two containers only (decision #142).
+# (An account set up by an earlier version, with access on the whole account,
+# is found too, and reported below as needing to be narrowed.)
+$storage = @(Find-Part storage Microsoft.Storage/storageAccounts $Roles.Storage { param($r) "$($r.id)/blobServices/default/containers/osd365io-private-repository"; $r.id })
 $st = $null
 if ($storage.Count -eq 0) { Write-Missing 'No storage account set up for the packagers group. Run 2-Storage.ps1.' }
 elseif ($storage.Count -gt 1) { Write-Missing "$($storage.Count) storage accounts are set up for the packagers group ($($storage.name -join ', ')). Remove the tag from all but one." }
@@ -464,9 +507,14 @@ else {
     if (-not $props.isVersioningEnabled -or -not $props.deleteRetentionPolicy.enabled) { Write-Missing 'Versioning or soft delete is off. Run 2-Storage.ps1 again.' }
     else { Write-Done "Versioning on, deleted files kept for $($props.deleteRetentionPolicy.days) days" }
     foreach ($c in 'osd365io-private-repository', 'osd365io-public-repository') {
-        if (Find-Az storage container-rm show --storage-account $st.name --resource-group $st.resourceGroup --name $c --subscription $st.sub) {
-            Write-Done "Container: $c"
-        } else { Write-Missing "Container $c is missing. Run 2-Storage.ps1 again." }
+        if (-not (Find-Az storage container-rm show --storage-account $st.name --resource-group $st.resourceGroup --name $c --subscription $st.sub)) {
+            Write-Missing "Container $c is missing. Run 2-Storage.ps1 again."
+        } elseif (-not (Test-GroupRole "$($st.id)/blobServices/default/containers/$c" $Roles.Storage $st.sub)) {
+            Write-Missing "The packagers group has no access to container $c. Run 2-Storage.ps1 again."
+        } else { Write-Done "Container: $c, packagers have access" }
+    }
+    if (Test-GroupRole $st.id $Roles.Storage $st.sub) {
+        Write-Missing 'The packagers group still has access to the whole storage account, not only its two containers. Run 2-Storage.ps1 again to narrow it.'
     }
 }
 Complete-Step $(if ($Missing.Count -gt $before) { 'warning' } else { 'done' })
@@ -476,7 +524,8 @@ Complete-Step $(if ($Missing.Count -gt $before) { 'warning' } else { 'done' })
 
 Start-Step 'Part 3: Microsoft Foundry'
 $before = $Missing.Count
-$foundry = @(Find-Part foundry Microsoft.CognitiveServices/accounts $Roles.Foundry { param($r) $r.id })
+# In your organisation's own resource the role is on the project only (decision #147).
+$foundry = @(Find-Part foundry Microsoft.CognitiveServices/accounts $Roles.Foundry { param($r) if ($r.tags.'osd365io-shared' -eq 'yes' -and $r.tags.'osd365io-project') { "$($r.id)/projects/$($r.tags.'osd365io-project')" } else { $r.id } })
 $endpoint = $null; $models = @()
 if ($foundry.Count -eq 0) { Write-Missing 'No Foundry resource set up for the packagers group. Run 3-Foundry.ps1.' }
 elseif ($foundry.Count -gt 1) { Write-Missing "$($foundry.Count) Foundry resources are set up for the packagers group ($($foundry.name -join ', ')). Remove the tag from all but one." }
@@ -486,8 +535,11 @@ else {
     Write-Done "Foundry resource: $($fd.name), packagers have access"
     $shared = $fd.tags.'osd365io-shared' -eq 'yes'
     if ($acct.properties.disableLocalAuth) { Write-Done 'Sign-in only, no keys' }
-    elseif ($shared) { Write-Warn 'Keys are on for your organisation''s own Foundry resource; packagers sign in either way.' }
+    elseif ($shared) { Write-Note 'Keys are on for your organisation''s own Foundry resource; packagers have no access to them.' }
     else { Write-Missing 'Keys are turned on for the Foundry resource. Run 3-Foundry.ps1 again.' }
+    if ($shared -and (Test-GroupRole $fd.id $Roles.Foundry $fd.sub)) {
+        Write-Missing 'The packagers group still has access to the whole of your organisation''s Foundry resource, not only its project. Run 3-Foundry.ps1 again to narrow it.'
+    }
     $projectName = $fd.tags.'osd365io-project'
     $project = if ($projectName) { Find-Az cognitiveservices account project show --name $fd.name --resource-group $fd.resourceGroup --project-name $projectName --subscription $fd.sub }
     if (-not $project) { Write-Missing 'The Foundry project is missing. Run 3-Foundry.ps1 again.' }
@@ -512,13 +564,50 @@ else {
 Complete-Step $(if ($Missing.Count -gt $before) { 'warning' } else { 'done' })
 
 #endregion
+# Private Trust: the value devices are told to trust (decisions #138, #139).
+# Each Private certificate carries two: the identity validation's, shared by
+# every profile made from that validation, and the profile's own. Which is
+# which is worked out from your tenant ID, or else from the account's other
+# profiles made from the same
+# validation (a CI Policy profile carries the validation's value under
+# 1.3.6.1.4.1.311.97.1.4.1.), never from the order alone (review 2bd64c0,
+# signing finding 3). With no other such profile, the validation's value is
+# carried by this profile alone, so either value trusts only it; the last
+# one is taken, and part 5 checks again on every run.
+function Get-ProfileIdentity($AccountId, $Profile) {
+    $prefix = '1.3.6.1.4.1.311.97.1.3.1.'
+    # The numbers after the Private Trust (1.3.1) or CI Policy (1.4.1) prefix.
+    $tails = { param($p, [string[]] $Kinds) @("$(@($p.properties.certificates)[0].enhancedKeyUsage)".Split(',') | ForEach-Object { $_.Trim() } |
+                Where-Object { $k = $_; $Kinds | Where-Object { $k.StartsWith("1.3.6.1.4.1.311.97.$_.") } } | ForEach-Object { ($_ -split '\.', 12)[11] }) }
+    $own = @(& $tails $Profile '1.3.1')
+    if ($own.Count -ne 2) { return }
+    # The validation's value is your tenant ID written as eight numbers (seen
+    # on Microsoft's certificates, 14 Dec 2026): when exactly one value is
+    # that, the other is the profile's own.
+    $hex = ([guid]$Target.Tenant).ToString('N')
+    $tenantTail = (0..7 | ForEach-Object { [Convert]::ToInt32($hex.Substring($_ * 4, 4), 16) }) -join '.'
+    $notTenant = @($own | Where-Object { $_ -ne $tenantTail })
+    if ($notTenant.Count -eq 1) { return "$prefix$($notTenant[0])" }
+    $siblings = @((Invoke-Arm GET "$AccountId/certificateProfiles?api-version=2025-10-13").value |
+            Where-Object { $_.name -ne $Profile.name -and $_.properties.identityValidationId -eq $Profile.properties.identityValidationId })
+    $shared = @($siblings | ForEach-Object { & $tails $_ @('1.3.1', '1.4.1') } | Where-Object { $_ -in $own } | Select-Object -Unique)
+    if ($shared.Count -eq 1) { return "$prefix$(@($own | Where-Object { $_ -ne $shared[0] })[0])" }
+    if ($shared.Count -gt 1) { return }   # both values shared: cannot tell, so neither is offered
+    if ($siblings | Where-Object { @($_.properties.certificates).Count }) { return }   # nothing shared with a sibling: unexpected, so neither
+    "$prefix$($own[-1])"
+}
+
 #region 5. Azure Artifact Signing (part 4, optional) ------------------------------------------
 
 Start-Step 'Part 4: Azure Artifact Signing (optional)'
 $before = $Missing.Count
 $signing = $null
 $sig = @(Find-Part signing Microsoft.CodeSigning/codeSigningAccounts $Roles.Signer { param($r) "$($r.id)/certificateProfiles/$($r.tags.'osd365io-profile')" })
-if ($sig.Count -eq 0) {
+if ($sig.Count -eq 0 -and $script:Unused.Count -gt 0) {
+    # Set up once, but the packagers group has lost its access: never quietly
+    # written as "no signing" (review 2bd64c0, setup finding 13).
+    Write-Missing "Azure Artifact Signing was set up ($($script:Unused.name -join ', ')), but the packagers group can no longer sign with it. Run 4-Signing.ps1 again, or remove the osd365io tag from the account if packagers should no longer use it."
+} elseif ($sig.Count -eq 0) {
     Write-Note 'Not set up, or still waiting for identity validation. Packagers can sign with your own certificate instead.'
 } elseif ($sig.Count -gt 1) {
     Write-Missing "$($sig.Count) signing accounts are set up for the packagers group ($($sig.name -join ', ')). Remove the tag from all but one."
@@ -535,12 +624,10 @@ if ($sig.Count -eq 0) {
         if ($cp.properties.status -and $cp.properties.status -ne 'Active') { Write-Warn "The certificate profile is $($cp.properties.status); signing works once it is Active." }
         $signing = [ordered]@{ account = $sa.name; profile = $profileName; endpoint = $acct.properties.accountUri.TrimEnd('/'); trust = $trust }
         if ($trust -eq 'private') {
-            # This profile's own value, listed last; the first is shared by every
-            # Private profile from the same identity validation (decision #139).
-            $values = @("$(@($cp.properties.certificates)[0].enhancedKeyUsage)".Split(',') |
-                    ForEach-Object { $_.Trim() } | Where-Object { $_ -like '1.3.6.1.4.1.311.97.1.3.1.*' })
-            if ($values.Count -ge 2) { $signing.identity = $values[-1] }
-            else { Write-Warn 'The Private Trust profile has no certificate yet, so its identity value is not in the file. Run this script again in a few minutes.' }
+            # This profile's own value, never the validation's (decision #139).
+            $id = Get-ProfileIdentity $sa.id $cp
+            if ($id) { $signing.identity = $id }
+            else { Write-Missing "The identity value of the Private Trust profile $profileName could not be read from its certificate, and devices need it. A new profile gets its first certificate within a few minutes: run this script again then. If it stays missing, run 4-Signing.ps1 again." }
         }
         Write-Done "Signing: $($sa.name), profile $profileName ($trust trust), packagers have access"
         if ($trust -eq 'private') { Write-Note 'Private Trust: devices trust these packages only where your Private Trust device policy names your organisation''s identity (see 4-Signing.ps1).' }
@@ -553,7 +640,15 @@ Complete-Step $(if ($Missing.Count -gt $before) { 'warning' } else { 'done' })
 
 if ($Missing.Count -gt 0) {
     Complete-Run 'Not ready yet: no file written' ([ordered]@{ 'To fix' = "$($Missing.Count) item(s), listed above" }) $Missing
-    exit 1
+    # Run from memory (decision #146): exit would close Cloud Shell itself.
+    $global:LASTEXITCODE = 1; return
+}
+
+# -WhatIf checks everything and writes nothing (review 2bd64c0, setup
+# finding 29).
+if ($WhatIfPreference) {
+    Complete-Run 'Ready: nothing written (-WhatIf)' ([ordered]@{ 'Checked' = 'Every part is set up and the packagers group has access' })
+    return
 }
 
 Start-Step 'Writing the connection file'
@@ -567,6 +662,12 @@ $path = Join-Path $OutputFolder "$name.osd365io-connection"
 $require = [bool]$RequireSigning
 if (Test-Path -LiteralPath $path) {
     $old = try { Get-Content -LiteralPath $path -Raw | ConvertFrom-Json } catch { $null }
+    if ($old.signing.identity -and $signing.identity -and $old.signing.identity -ne $signing.identity) {
+        Write-Warn "The Private Trust identity value has changed from $($old.signing.identity) to $($signing.identity). Update the device policy setting ""Trust your organisation's Private Trust signatures"": list the new value, and remove the old one once every package is signed again."
+    }
+    if (-not $old -and -not $PSBoundParameters.ContainsKey('RequireSigning')) {
+        Write-Warn 'The existing file could not be read, so whether it required signing is not known. Run again with -RequireSigning if every package must be signed.'
+    }
     if ($old.policy.requireSigning -and -not $PSBoundParameters.ContainsKey('RequireSigning')) {
         $require = $true; Write-Note 'Signing stays required, as in the previous file (-RequireSigning:$false to change).'
     }
@@ -591,10 +692,13 @@ $connection = [ordered]@{
     signing      = $signing
     policy       = [ordered]@{ requireSigning = $require }
 }
-# Written to a temporary file first, then moved into place, so a failure
-# never leaves a half-written file.
-$tmp = "$path.tmp"
-$connection | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $tmp -Encoding utf8NoBOM
+# Written to a new temporary file of its own first (never one that already
+# exists, so never through a link someone left there), then moved into place,
+# so a failure never leaves a half-written file and two runs never share one.
+$tmp = "$path.$([guid]::NewGuid().ToString('N')).tmp"
+$bytes = [Text.UTF8Encoding]::new($false).GetBytes(($connection | ConvertTo-Json -Depth 6))
+$stream = [IO.File]::Open($tmp, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
 Move-Item -LiteralPath $tmp -Destination $path -Force
 Write-Done "Written: $path"
 
@@ -612,5 +716,6 @@ Complete-Run 'Done' ([ordered]@{
     Write-Warn $_.Exception.Message
     Complete-Step 'failed'
     Complete-Run 'Stopped with an error' $null @('Fix the problem above and run this script again.')
-    exit 1
+    # Run from memory (decision #146): exit would close Cloud Shell itself.
+    $global:LASTEXITCODE = 1; return
 }
